@@ -170,6 +170,11 @@ node tools/bridge.js finalize --package <交换文件.sgs-pkg.json> --out <空�
 | 只收 bound template | draft/point/roi/text 不进 assets、bound template 进 assets |
 | profileStatus 计数 | bound/draft/missing 计数正确 |
 | 竖屏/错端帧不进导出 | 与 P1-3 几何校验联动 |
+| 状态切换与几何闸门 | 几何不完备时确认 bound 被拒、状态不变；完备才可 draft→bound；bound→draft 自由；missing 无切换按钮 |
+| 识别物列表徽标 | 草稿/已绑定/缺失徽标与实际 status 一致、对应 profileCounts |
+| consumes 默认与补全 | 新建场景自带全 false consumes；老场景只对缺失键补 false、不覆盖已有值；已存在 jadeOrPay=true 保留原值、导出被守卫拒（不静默改安全） |
+| jadeOrPay 不可变 true | 任何路径无法把 jadeOrPay 设 true；尝试构造 true 时导出仍被守卫拒 |
+| 设置 tab checkbox | 体力/精力/元宝/粮草切换正确写回 scene.consumes；jadeOrPay 无编辑控件 |
 
 ### 5.3 必须真人点测（DOM 覆盖不了）
 
@@ -189,6 +194,30 @@ node tools/bridge.js finalize --package <交换文件.sgs-pkg.json> --out <空�
 ### 6.2 bound/draft/missing 计数
 
 - 写进契约已有的 `manifest.scenes[].profileStatus`，不引入新字段。
+
+### 6.2bis 识别物绑定状态入口（draft→bound，小乔 2026-11-29 拍板）
+
+导出只收 `status===bound` 的识别物（见 6.1），因此工作台必须提供把标注从 draft 推进到 bound 的 UI 入口：
+
+- **状态切换按钮**：识别物 popover 编辑卡片顶部显示当前 binding 在 activeProfile 下的状态——`● 草稿（点击确认绑定）` / `✓ 已绑定（点击退回草稿）`。**仅 `emu-ld-960x540` profile 可操作**；真机只读 profile 不显示或禁用。
+- **数据落点**：`element.bindings[activeProfile].status` ∈ `draft | bound`；新标注默认 `draft`（沿用现有 convertScene 现状）。
+- **draft→bound 的几何完备闸门**（否则 alert 阻止并说明缺什么）：
+  - `point`：需合法 x/y 且在 curW/curH 内；
+  - `roi/template`：需合法 rect（4 值、x2>x1、y2>y1、不越界）；
+  - `text`：还需非空 text；
+  - `template`：额外要求绑定帧存在且有 dataUrl（导出裁剪要用）。
+- **bound→draft**：随时可退，无几何限制（仅撤销确认）。
+- **missing**：无 binding 的元素没有切换按钮，须先在画布标注生成 draft binding 后才能确认。
+- **列表徽标**：识别物列表每行标题加草稿/已绑定/缺失徽标，对应导出时的 profileCounts，让用户一眼看清还差几个未确认。
+
+> 本节与 6.1「assets 只收 bound template」一致：bound 是导出闸门的前置状态，draft/missing 的识别物只参与 UI、不进导出包。
+
+### 6.2ter 场景 consumes 安全声明（小乔 2026-11-29 拍板）
+
+- **jadeOrPay 恒 false**：安全红线，工作台**不提供任何把它设 true 的入口**；`package-export` 的 fail-closed 守卫（jadeOrPay!==false 即拒）保留为最后防线，不许删。
+- **新建场景默认值**：新建场景初始化时默认写入完整 consumes `{stamina:false, energy:false, sycee:false, fodder:false, jadeOrPay:false}`。
+- **老数据惰性补全**：仅对 consumes 缺失、或其内缺失的字段补 false；其中 **jadeOrPay 只在字段缺失时补 false**，若该字段已存在（无论 true/false）一律不覆盖、不改写——**若已存在 `jadeOrPay===true`，保留原值并由 `package-export` 的 fail-closed 守卫在导出时拒绝（退出 3），绝不静默改成安全状态**。stamina/energy/sycee/fodder 同理只补缺失键、不覆盖用户已选值。
+- **设置 tab UI**：加「资源消耗声明」区，四个 checkbox（体力 stamina / 精力 energy / 元宝 sycee / 粮草 fodder）绑定 `scene.consumes`；另放一行只读文字「玉璧/充值：永不允许（安全红线，已锁定）」，jadeOrPay 不出现可编辑控件。
 
 ### 6.3 不做的事
 
