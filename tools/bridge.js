@@ -65,6 +65,16 @@ try {
     const id = idFor(serial);
     fs.mkdirSync(path.join(BASE, '_bridge', id, 'frames'), { recursive: true });
     shot(serial, options['--tag']);
+  } else if (command === 'finalize') {
+    const options = {};
+    while (args.length) {
+      const key = args.shift();
+      if (!['--package', '--out'].includes(key) || !args.length || options[key] || args[0].startsWith('--')) { const e = new Error('finalize 参数错误'); e.code = 2; throw e; }
+      options[key] = args.shift();
+    }
+    const result = require('./bridge-finalize').finalize(options['--package'], options['--out']);
+    console.log('finalize ok ' + result.packageId + ' files=' + result.files.length);
+    for (const file of result.files) console.log(file.sha256 + ' ' + file.path);
   } else if (command === 'capture') {
     const action = args.shift(), options = {};
     while (args.length) {

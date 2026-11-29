@@ -22,12 +22,14 @@ function readRegular(root, relative) {
   if (!fs.statSync(current).isFile()) fail('不是普通文件: ' + relative);
   return fs.readFileSync(current);
 }
-function validate(root) {
+function validate(root, options) {
   root = path.resolve(root);
+  const manifestName = options && options.manifestName || 'manifest.json';
+  if (!['manifest.json', 'manifest.json.tmp'].includes(manifestName)) fail('manifest 名称无效');
   if (fs.lstatSync(root).isSymbolicLink() || !fs.statSync(root).isDirectory()) fail('包根目录无效');
   const entries = fs.readdirSync(root);
-  if (entries.some(x => !['manifest.json', 'recipe.json', 'assets'].includes(x))) fail('未知顶层文件');
-  const manifestBytes = readRegular(root, 'manifest.json');
+  if (entries.some(x => ![manifestName, 'recipe.json', 'assets'].includes(x))) fail('未知顶层文件');
+  const manifestBytes = readRegular(root, manifestName);
   const m = JSON.parse(manifestBytes.toString('utf8'));
   if (m.schema !== 'sgs-workbench/recipe-package' || m.schemaVersion !== 1 || !/^pkg-\d{8}-\d{6}$/.test(m.packageId || '') || typeof m.exportedAt !== 'string' || !/^\d{4}-\d\d-\d\dT.*(?:Z|[+-]\d\d:\d\d)$/.test(m.exportedAt) || Number.isNaN(Date.parse(m.exportedAt))) fail('manifest 标识无效');
   if (!Array.isArray(m.profiles) || !m.profiles.length || !Array.isArray(m.scenes) || !Array.isArray(m.files)) fail('manifest 列表无效');
