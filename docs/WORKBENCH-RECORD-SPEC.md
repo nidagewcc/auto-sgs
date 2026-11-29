@@ -39,34 +39,55 @@ PC pull（仅 closed）→ _bridge/<instanceId>/capture/<sceneId>/<会话ts>/ �
 
 ## 2. 悬浮球状态机（设备端核心）
 
-### 2.1 三个可见状态
+> 交互定稿（2026-11-29 用户最终拍板）：球面**只有一个「截图」按钮**，无开始/结束/数字/手势；会话的建立、结束、重录全部由 PC 控制台（bridge 令牌）控制，球不参与任何会话管理。此前的横条框、纯圆点、短按/长按、胶囊 A/B 方案均已废弃。
 
-| 球状态 | 含义 | 球上呈现 | 点击行为 |
-|---|---|---|---|
-| `idle` 空闲 | 采集 bundle 已启动、无在录会话 | 灰色小球 + "采集" | 忽略（无会话不截图），等待 start 令牌 |
-| `recording` 进行中 | 已绑定 sceneId 的会话在录 | 场景名 + 已存帧数（如"邮件 · 003"） | 截当前帧、序号自增、落盘、toast「已存 NNN」 |
-| `failed` 失败停摆 | 会话发生不可恢复错误 | 红色球 + 失败原因缩写 | 不截图、不响应，等 PC retry/stop |
+### 2.1 球面呈现与单一动作
 
-### 2.2 状态转移（只由令牌与内部错误驱动，球上无场景操作）
+- **一个「截图」文字按钮**：尺寸略放宽到能容纳两字（约 52×42dp 圆角矩形，不再是纯圆点），常驻文案**只有「截图」二字**，无数字、无场景名、无结束入口。
+- **唯一动作 = 点击截图**：不论当前是哪个状态，这个按钮的点击语义都是"截当前帧并上传"；无长短按区分、无长按结束分支。
+  - 处于 recording：截一帧、序号自增、落盘、toast 带场景名反馈「<sceneId> 已存 NNN」。
+  - **未在录制会话（idle/未 start）时点击：不截、不写任何文件**，仅 toast「未开始采集」。
+  - 处于 failed：不截图，toast 一次失败原因，等 PC retry/stop。
+- **颜色作辅助而非主交互**：灰=空闲、绿=录制中、红=失败，仅作状态提示；用户不需要靠颜色判断"点下去会发生什么"，因为点下去永远是截图（无会话则提示）。
+- 开始（建会话/绑定场景）与结束（封帧）一律由 PC 的 `capture:<scene>:start` / `capture:stop` 令牌驱动，设备端**不提供**开始/结束/重录按钮。
+
+### 2.2 状态转移（只由令牌与内部错误驱动）
 
 ```
 idle --capture:<scene>:start --> recording
-recording --capture:stop -------> closed（球回 idle）
-recording --内部错误------------> failed（球变红，保留现场）
+recording --capture:stop ------> closed（球回 idle）
+recording --内部 IO/shell 错误---> failed（球变红，保留现场）
 failed --capture:<scene>:retry -> 旧会话移 _discard（discarded）+ 新会话 recording
 recording --capture:<scene>:retry（主动作废重录）-> 同上
 任何状态 --capture:stop --------> 安全收尾（failed 下 stop 仅封帧/收球，不补救）
 ```
 
-- 球上**只有截图动作和一个结束小按钮**（结束等价于收到 stop）；不提供场景切换、命名、删除等管理 UI，避免游戏内操作负担与误触。
+- 球上**只有「截图」一个动作**；不提供场景切换、命名、删除、开始、结束等任何管理 UI。
 - 同一实例同一时刻最多一个在录会话；start 到达时若已有 recording 会话，拒绝并回写冲突状态（不自动覆盖，见 5.3）。
 
-### 2.3 悬浮窗实现约束（复用现网经验）
+### 2.3 触摸：拖动与点击的区分
 
-- 本设备 floaty 会 NPE（`src/ui.js:2` 已记录），球用 **Java View + WindowManager 直挂**，`TYPE_APPLICATION_OVERLAY` + `FLAG_NOT_FOCUSABLE`（参考 ui.js `_attachWindow/_lp`），保证不抢游戏触摸焦点。
-- 球可拖动但默认贴边、体积小，不遮挡右侧常用按钮；窗口登记进自身 `_views`，退出时统一 removeView。
+- 位移超阈值判定为**拖动**并记忆坐标（沿用 ui.js 悬浮球拖动思路，持久化到采集 bundle 自有本地小文件，不进配方包），重启回到用户拖到的角落；默认位置避开左上，建议右上或右下边角。
+- 位移未超阈值判定为**点击**（唯一动作=截图，见 2.1）。
+- **已移除长按结束分支**：不再有任何长按语义；未超阈值的按下即按普通点击处理，避免误触。
+
+### 2.4 悬浮窗实现约束（复用现网经验）
+
+- 本设备 floaty 会 NPE（`src/ui.js:2` 已记录），按钮用 **Java View + WindowManager 直挂**，`TYPE_APPLICATION_OVERLAY` + `FLAG_NOT_FOCUSABLE`（参考 ui.js `_attachWindow/_lp`），保证不抢游戏触摸焦点。
+- **截图时临时隐藏防入镜（关键）**：每次截图的时序为——先 removeView 隐藏悬浮窗 → root `screencap` 截帧 → 立即恢复显示。必须保证：
+  - 隐藏/恢复都 post 到主线程；恢复失败要能重试再显示，**绝不让按钮因异常消失**（消失 = 用户失去反馈，fail-closed）；
+  - 产出帧里不得出现采集 UI。验证标准：连续截 3 帧，PNG 中检测不到悬浮窗区域。
+- 窗口登记进自身 `_views`，退出时统一 removeView。
 - 孤儿窗口回收复用 `ui.recoverOrphans` 思路（WindowInspector 枚举全局 overlay 视图），采集 bundle 启动时只回收**自己标记**的窗口（用 tag 区分，不碰生产引擎窗口）。
-- 球的所有 UI 操作 post 到主线程执行（ui.js `_onMainSync` 模式）。
+- UI 操作一律 post 到主线程执行（ui.js `_onMainSync` 模式）。
+
+### 2.5 入镜污染与几何失败（2026-11-29 实测，已纳入设计）
+
+- **入镜污染**：v1 横条框被 root screencap 截进左上角污染标注区域。对策即 2.4 的"截图时临时隐藏"；idle/failed 状态下任何触发 screencap 的路径（含 list/桩测自检帧）都走同一隐藏-截图-恢复时序，不例外。
+- **几何失败降级（修复"一张不合格打死整个会话"）**：实测停在竖屏桌面（540×960）时点击截图，几何校验失败会把整个会话置 failed、0 帧作废（ui-probe 会话即如此）。改为**单帧级处理**：
+  - 单帧横屏/960×540 不符 → **只拒绝这一帧**、toast 提示原因、会话保持 recording 可继续，不置 failed；
+  - 只有写盘失败、root shell 不可用等 **IO/运行时错误**才置会话级 failed（见 6.1 的 `capture` 原因码）；
+  - 失败语义区分两种：`frameRejected`（单帧拒绝，可继续）与会话级 failed（需 PC 处置），两者分开口径、分开口径进日志与 manifest。
 
 ---
 
@@ -262,6 +283,18 @@ recording --capture:<scene>:retry（主动作废重录）-> 同上
 - **v1 不做 intent/am 自动拉起 AutoJs6**：未验证的隐式启动不进 v1，代码里预留启动接口位；后续用独立探针确认 AutoJs6 intent 启动可行后再补。这不违反红线——禁令针对拉起游戏 `com.sanguosha.mjz.mi`，拉起 AutoJs6 自身不在禁止范围。
 - **崩溃恢复**：引擎异常退出后心跳停摆，会话 manifest 停留 recording；引擎被手动/自启重新拉起时，看门狗把"无引擎归属的 recording"标记为 failed（不自动续录、不自动 retry），等待 PC 处置（见 6.2）。
 
+### 5.6 引擎重启后的会话恢复与 retry（2026-11-29 死锁修复）
+
+**问题（实测）**：引擎中途重启后内存 `current` 为空，而 retry 原只认内存 current；同时 control 层"存在 failed 会话就拒绝新 start"。结果是——盘上遗留的 failed/recording 会话既无法被 retry（报 `no retryable session`），又永久挡住 start，形成死锁。ui-probe 会话即此例。
+
+**修复语义（冻结）**：
+
+1. **retry 在内存态丢失时从盘上恢复目标会话**：`current` 为空或 sceneId 不匹配时，retry 按传入 sceneId 枚举 `capture/<sceneId>/` 下的会话，复用 `recoverInterrupted` 的校验逻辑（manifest schema、命名白名单、realpath、symlink 检查），**找到唯一的 failed/recording 会话**加载为 current，再走现有 retry 事务；找不到或命中多个活动会话 → 才报 `no retryable session`，不猜测。
+2. **start 语义不变**：存在 failed/recording 活动会话时仍拒绝 start（防止误丢证据）；但用户可通过上面第 1 条的 retry 清掉任意重启遗留会话，从而解锁 start。二者配套，不留死锁。
+3. **两种遗留都要能清**：盘上 failed（上次几何/IO 遗留）与 recording（上次崩溃遗留）经本路径都被正确隔离进 `_discard` 并建新会话。
+4. **边界**：盘上出现多个 failed/recording 会话时 retry 明确报错退出、不自动选择；所有路径仍过 safe() 白名单与 manifest schema 校验。协议格式与事务四阶段不变。
+5. 配套桩测：模拟引擎重启（current 空）+ 盘上一个 failed 会话 → retry 成功隔离并建新会话；多活动会话 → 报错不猜；recording 遗留 → 同样正确隔离。
+
 ### 5.5 serial 与 instanceId（2026-11-28 补充，主定义在桥接 spec）
 
 - 采集子命令的 `--serial` 校验与实例派生规则**完全沿用** `docs/WORKBENCH-BRIDGE-SPEC.md` 4.1~4.3，本 spec 不重复定义：
@@ -277,16 +310,20 @@ recording --capture:<scene>:retry（主动作废重录）-> 同上
 
 ### 6.1 失败检测（设备侧自检，不假装成功）
 
-| 原因码 | 触发 | 行为 |
-|---|---|---|
-| `capture` | root shell/screencap 调用失败（su 不可用、命令异常、黑帧） | 球变红、manifest failed、停止截图；按 4.3 上报，不擅自切投影 |
-| `storage` | 目录不可写/磁盘满 | 同上，已存帧保留 |
-| `geometry` | 连续几何校验失败（方向/尺寸异常，非 960×540 横屏） | 同上 |
-| `io` | 帧写盘或 manifest 原子写失败 | 同上 |
-| `heartbeat` | 心跳线程异常退出（看门狗检测） | 球变红，等待令牌，不自行重启 |
+**两层口径：单帧拒绝（frameRejected）不毁会话；只有 IO/运行时错误才置会话级 failed。**
 
-- failed 后球**不自动重试、不自行重启会话**，避免在用户不知情时产生混杂帧；只显示红色状态与原因，等 PC `retry` 或 `stop`。
-- 所有失败都写 lastError 与时间，manifest 停在 failed；已落盘的帧不删。
+| 原因码 | 层级 | 触发 | 行为 |
+|---|---|---|---|
+| `frameRejected` | 单帧（不置 failed） | 单帧几何不符（竖屏/非 960×540）、PNG 魔数/尺寸校验失败 | 只拒绝这一帧、toast 提示原因、写一条告警；会话保持 recording，可继续点截图 |
+| `capture` | 会话级 failed | root shell/screencap 调用持续失败（su 不可用、命令异常、反复黑帧） | 球变红、manifest failed、停止截图；按 2.5/4.3 上报，不擅自切投影 |
+| `storage` | 会话级 failed | 目录不可写/磁盘满 | 同上，已存帧保留 |
+| `io` | 会话级 failed | 帧写盘或 manifest 原子写失败 | 同上 |
+| `heartbeat` | 会话级 failed | 心跳线程异常退出（看门狗检测） | 球变红，等待令牌，不自行重启 |
+
+- 关键（2026-11-29 修复）：**单帧几何不符不再终结会话**——此前 ui-probe 因停在竖屏桌面（540×960）点截图，一次几何失败就把整个会话置 failed、0 帧作废。现改为 frameRejected 只拒当帧、提示"当前不是横屏 960×540"，进游戏横屏后继续即可，不毁会话。
+- 会话级 failed 后球**不自动重试、不自行重启会话**，避免在用户不知情时产生混杂帧；只显示红色状态与原因，等 PC `retry` 或 `stop`。
+- frameRejected 计数与会话级 failed 分开记录：manifest 的 `frames[]` 只含成功落盘帧；拒绝帧进 `rejected[]`（时间、原因码、原始宽高），便于事后对账，但不计入 frameCount。
+- 会话级 failed 写 lastError 与时间，manifest 停在 failed；已落盘的帧不删。
 
 ### 6.2 retry 语义（PC 一键重录）
 
@@ -339,12 +376,13 @@ recording --capture:<scene>:retry（主动作废重录）-> 同上
 
 0. 手动启动一次采集 bundle，确认 capture-heartbeat.txt 每 3 秒刷新；停掉引擎后 `capture start` 应退出 9 且不留下令牌文件。
 1. PC `capture start --serial emulator-5554 --scene mail`（或同一实例以 `127.0.0.1:5555` 连入，见 5.5）→ 生成 rid、写四段令牌，球显示"邮件 · 000"进入 recording，bridge 只按该 rid 收到回执；引擎未消费前重发**同一 rid 令牌**幂等成功、发不同令牌（含同命令新 rid）退出 2 且原令牌不变。两种 serial 形态下派生的 instanceId 均为 `ld-5554`、落盘目录一致。
-2. 用户在游戏里逐步操作，每步点一次球，产生 001.png…NNN.png 与 toast 反馈；root screencap 回读校验全部 960×540。
+2. 用户在游戏里逐步操作，点「截图」按钮，产生 001.png…NNN.png 与 toast「<sceneId> 已存 NNN」反馈；root screencap 回读校验全部 960×540；**关键验收：连续 3 帧 PNG 中检测不到任何悬浮窗/采集 UI 区域**（2.4/2.5 临时隐藏时序生效）。竖屏桌面时点击应只 frameRejected、toast 提示、不毁会话。
 3. 人为制造一次失败条件（如撤销 root 授权或令 screencap 失败）→ 球变红 failed；`capture retry` → 回执 `retry` 字段带齐新旧 sessionId，旧会话进 `_discard`、新会话 001 重计。
 4. 正常操作后 `capture stop` → manifest=closed、球收，stop 回执 state=closed。
 5. **rid 桩测四项**：① 预置一个延迟的旧 rid 回执文件，新发请求只认自己的 rid、绝不匹配旧文件；② 写入 rid 缺失/非法的损坏令牌，引擎不执行、告警并删文件（退出 2）；③ 删掉本次 rid 回执制造缺失，bridge 15s 后退出 12 且不重发；④ retry 回执含新旧两个 sessionId。
 6. `capture list` 在引擎离线时仍能列出 closed 与 discarded 分组；`capture pull` 只拉 closed 会话（非 closed 退出 11）且帧数对账一致；discarded 需 `--include-discard`；回执目录超过 50 个时引擎 reconcile 只删最旧的已知命名文件。
-7. 红线扫描确认无注入/点击/拉起游戏命令，生产引擎运行不受影响、不被采集 bundle 停止；全程游戏未被脚本操作。
+7. **UI 桩测（2.1/2.3/2.5）**：球面只有「截图」单按钮、无结束/数字/长按分支；未 start 时点击只 toast「未开始采集」、不写任何文件；点击与拖动区分正确（拖动不触发截图）；竖屏/几何不符时单帧 frameRejected、会话不置 failed；隐藏-截图-恢复顺序正确，恢复失败时按钮能重试显示、不消失。
+8. 红线扫描确认无注入/点击/拉起游戏命令，生产引擎运行不受影响、不被采集 bundle 停止；全程游戏未被脚本操作。
 
 ---
 
@@ -365,13 +403,15 @@ recording --capture:<scene>:retry（主动作废重录）-> 同上
 | 编号 | 决策点 | 结论 |
 |---|---|---|
 | C1 | 采集 bundle 入口路径 | 独立 `_capture.js`（与 `_main.js` 平级不同目录），保证 lifecycle 不互杀 |
-| C2 | 球上是否保留"结束"小按钮 | 保留（等价 stop 令牌），但不放任何场景管理控件 |
+| C2 | 球上交互方式（2026-11-29 用户最终拍板，取代此前所有版本） | 球面常驻单一文字「截图」（约 52×42dp 圆角矩形），无数字/无结束按钮/无长短按手势；点击唯一语义=截图上传；未 start 时只 toast「未开始采集」不写文件；开始/结束/重录全部由 PC 控制台令牌控制，颜色（灰/绿/红）仅作辅助 |
 | C3 | retry 后 `_discard` 保留策略 | 永久保留到人工清理，不自动删；list 默认折叠、pull 需显式开关 |
 | C4 | pull 是否允许未 closed 会话 | 不允许（退出 11）；排障用 `--include-discard`，recording 一律不拉 |
 | C5 | 采集与生产引擎同时运行 | 机制允许、操作上不建议；文档提示错峰使用 |
 | C6 | 引擎启动与存活 | 常驻引擎 + 首次手动运行一次 + AutoJs6 开机自启；3 秒刷新 capture-heartbeat.txt；bridge 写令牌前查心跳，>10s 离线退出 9；v1 不做 intent 自动拉起，仅留接口位 |
 | C7 | 令牌槽冲突 | 单槽；同内容幂等成功，不同内容拒绝（退出 2）不覆盖不排队；忙闲写 manifest 不占令牌文件，v1 不做命令队列 |
 | C8（2026-11-28，协议 v1.1） | requestId 与回执 | 令牌扩为四段 `capture:<scene|->:<cmd>:<rid>`，rid 正则 `^r\d{13}[0-9a-f]{4}$`；回执写 `capture-receipts/<rid>.json`，bridge 只认自己的 rid，15s 超时退出 12；rid 只管回执认亲、不做排队去重，同内容不同 rid 算新请求；回执留最近 50 个，reconcile 按已知命名清最旧 |
+| C9（2026-11-29，悬浮 UI 实测后） | 防入镜与几何降级 | 截图前先隐藏悬浮窗→screencap→恢复（恢复失败重试、按钮不消失），产出帧不得含采集 UI；几何/竖屏不符单帧 frameRejected 不毁会话，仅 IO/运行时错误置会话级 failed |
+| C10（2026-11-29，重启死锁修复） | 重启后会话恢复与 retry | 内存 current 空/scene 不匹配时，retry 按 scene 枚举盘上会话、复用 recoverInterrupted 校验加载唯一 failed/recording 会话，找不到或多个才报 no retryable session；start 遇活动会话仍拒（防误丢证据），靠本条 retry 解锁 |
 
 ### 11.2 风险与未验证
 
@@ -383,6 +423,8 @@ recording --capture:<scene>:retry（主动作废重录）-> 同上
 - **R-C6（崩溃对账）**：bundle 异常退出后心跳停摆、会话停留 recording；引擎重新拉起（手动/开机自启）时看门狗把"无主人的 recording"标记为 failed 待处置，不自动续录、不自动 retry。
 - **R-C7（开机自启可靠性）**：AutoJs6 定时任务"设备开机启动"在雷电上的生效情况需实测；自启失败时 capture 命令会以退出 9 暴露，人工补一次手动启动即可，不静默失败。
 - **R-C8（intent 自动拉起挂起）**：v1 预留接口但不实现 intent 拉起 AutoJs6；待独立探针验证后单独立项，避免未验证的隐式启动进 v1。
+- **R-C10（重启死锁）——已修复（2026-11-29）**：引擎重启后内存 current 丢失，原 retry 只认内存态导致盘上 failed/recording 会话既不能 retry 又永久挡住 start。已按 5.6/C10 改为 retry 从盘上按 scene 恢复唯一活动会话；实测验证对象为设备上遗留的 ui-probe/failed 会话，桩测覆盖重启空 current、多活动会话不猜、recording 遗留隔离三种路径。
+- **R-C9（悬浮 UI 入镜与恢复失败，2026-11-29 实测后）**：v1 横条框被 root screencap 截进画面、污染左上角，已按 2.4/2.5 改为"截图前先隐藏、截后恢复"；残余风险是隐藏-恢复的时序与主线程同步（恢复失败不得让按钮永久消失），桩测须覆盖恢复失败重试路径。约 52×42dp 的「截图」按钮在 960×540 下仍可能压住边角按钮，靠可拖动记忆 + 默认靠边规避，实际遮挡效果以用户拖动后为准。
 
 ---
 
