@@ -11,11 +11,7 @@ function adbPath() {
   return process.env.AUTOSGS_ADB || settings.adb || DEFAULT_ADB;
 }
 function adb(args) { return execFileSync(adbPath(), args, { encoding: 'buffer', maxBuffer: 32 * 1024 * 1024 }); }
-function idFor(serial) {
-  const match = /^emulator-(\d+)$/.exec(serial || '');
-  if (!match) throw new Error('必须指定 emulator-<端口> serial');
-  return 'ld-' + match[1];
-}
+const { idFor, parseDevices } = require('./bridge-serial');
 function frame(serial) {
   idFor(serial);
   const data = adb(['-s', serial, 'exec-out', 'screencap', '-p']);
@@ -23,21 +19,16 @@ function frame(serial) {
   return { data, width: data.readUInt32BE(16), height: data.readUInt32BE(20) };
 }
 function instances() {
-  const lines = adb(['devices', '-l']).toString('utf8').split(/\r?\n/);
+  const devices = parseDevices(adb(['devices', '-l']).toString('utf8'));
   let failed = false;
-  let count = 0;
-  for (const line of lines) {
-    const match = /^(emulator-\d+)\s+(\S+)/.exec(line);
-    if (!match) continue;
-    count++;
-    const item = { serial: match[1], instanceId: idFor(match[1]), state: match[2] };
+  for (const item of devices) {
     if (item.state === 'device') {
       try { const f = frame(item.serial); item.width = f.width; item.height = f.height; if (f.width !== 960 || f.height !== 540) failed = true; }
       catch (error) { item.error = error.message; failed = true; }
     } else failed = true;
     console.log(JSON.stringify(item));
   }
-  if (!count) { console.error('bridge: 未发现模拟器'); failed = true; }
+  if (!devices.length) { console.error('bridge: 未发现模拟器'); failed = true; }
   if (failed) process.exitCode = 1;
 }
 function shot(serial, tag) {
