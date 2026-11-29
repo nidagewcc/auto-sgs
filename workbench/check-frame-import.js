@@ -5,5 +5,8 @@ async function run(){let b=boot();b.els.framesInput.files=[{name:'竖屏.png',da
 b=boot();b.els.framesInput.files=[{name:'正常.png',data:'960x540'}];await b.els.framesInput.onchange();assert.equal(b.frames().length,1,JSON.stringify(b.alerts));assert.equal(b.frames()[0].profile,'emu-ld-960x540');assert.equal(b.frames()[0].width,960);
 b=boot();b.els.framesInput.files=[{name:'同比例.png',data:'1280x720'}];await b.els.framesInput.onchange();assert.equal(b.frames().length,1);assert(b.alerts.some(x=>x.includes('尺寸不同')));
 b=boot();b.els.framesInput.files=[{name:'等待.png',data:'960x540',hold:true}];const pending=b.els.framesInput.onchange();assert.equal(b.waiting.length,1);b.els.profileSelect.value='device-real-2772x1280';b.els.profileSelect.onchange();b.waiting[0]();await pending;assert.equal(b.frames().length,0);assert(b.alerts.some(x=>x.includes('已切换')));
-console.log('PASS 导入事件：竖屏拒绝、正常导入、异尺寸告警及切换中取消');}
+b=boot();b.els.framesInput.files=[{name:'一.png',data:'960x540'},{name:'二.png',data:'960x540'},{name:'三.png',data:'960x540'}];await b.els.framesInput.onchange();assert.equal(b.frames().length,3);assert.deepEqual(b.frames().map(x=>x.name),['一.png','二.png','三.png']);assert(b.frames().every(x=>x.profile==='emu-ld-960x540'));
+b=boot();b.els.framesInput.files=[{name:'好.png',data:'960x540'},{name:'真机.png',data:'2772x1280'}];await b.els.framesInput.onchange();assert.equal(b.frames().length,0);assert(b.alerts.some(x=>x.includes('真机')&&x.includes('切换')&&x.includes('只读')));
+b=boot();b.els.framesInput.files=[{name:'好.png',data:'960x540'},{name:'坏.png',data:'540x960'}];await b.els.framesInput.onchange();assert.equal(b.frames().length,0);
+console.log('PASS 导入事件：批量、错端、竖屏整批拒绝、异尺寸告警及切换中取消');}
 run().catch(e=>{console.error(e);process.exitCode=1});
