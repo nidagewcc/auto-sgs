@@ -1,0 +1,12 @@
+'use strict';
+const assert = require('assert');
+const geometry = require('./profile-geometry');
+const box = geometry.contain(960, 540, 1200, 900);
+assert.deepStrictEqual(box, {x:0,y:112.5,width:1200,height:675,scale:1.25});
+assert.deepStrictEqual(geometry.inverse(600,450,box), {x:480,y:270});
+assert.deepStrictEqual(geometry.validateImage(540,960,960,540), {ok:false,reason:'orientation'});
+assert.deepStrictEqual(geometry.validateImage(1280,720,960,540), {ok:true,warning:'size'});
+assert.deepStrictEqual(geometry.validateImage(960,540,960,540), {ok:true,warning:null});
+assert.deepStrictEqual(geometry.validateImage(1000,540,960,540), {ok:false,reason:'ratio'});
+assert.throws(()=>geometry.contain(0,540,960,540));
+console.log('PASS 等比留边、逆坐标、图像方向与尺寸校验');
