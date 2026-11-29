@@ -34,7 +34,7 @@
 | 采集帧导入 | 手动多选 PNG 导入到当前 profile 的当前场景；几何比例校验 |
 | 识别物标注 | 在帧上取 point / 框 roi / 框 template / 框 text（沿用 v3 四类识别物），写进当前 profile 的 bindings |
 | bound 闸门 | 每识别物在当前 profile 可标 draft→bound；缺 binding 的 profile 显示 missing |
-| 契约导出 | 导出目录包描述（manifest + recipe.json + assets），sha256 能算则自算、不能算则留待 CLI 补 |
+| 契约导出 | 导出 zip 包（manifest + recipe.json + assets）；浏览器侧 sha256 留空，由 `bridge finalize`（Node）回填后再 deploy |
 | 老数据迁移 | v3 自动迁入真机 profile，坐标语义不变 |
 
 ### 1.2 明确不做（后置）
@@ -162,32 +162,22 @@ element = {
 - assets/<profileId>/ = 该 profile 下所有 `kind=template` 且已 bound 的元素的裁剪图（从绑定帧的 rect 裁剪 PNG）。
 - manifest.json = 契约 2.1 字段：schema/schemaVersion/packageId/exportedAt/profiles/scenes（含每 scene 每 profile 的 bound/draft/missing）/files[]。
 
-### 5.2 sha256 计算（关键不确定项）
+### 5.2 sha256 计算（已定稿，W1）
 
-浏览器侧对二进制素材算 sha256：
+**浏览器侧不计算 sha256**。`crypto.subtle` 要求安全上下文（https/localhost），file:// 双击打开时多数浏览器 `window.crypto.subtle` 不可靠，W1（小乔 2026-11-29 拍板）已定不依赖它。
 
-- **首选**：`crypto.subtle.digest('SHA-256', await file.arrayBuffer())`。
-- **【待验证 T1】file:// 双击打开时 crypto.subtle 的可用性**：`crypto.subtle` 要求**安全上下文**（https 或 localhost）；`file://` 在多数现代浏览器里 `window.crypto.subtle` 为 **undefined**。若属实，浏览器内无法自算 sha256。
-- **探针验证方法**（一段 10 行以内的 test.html，file:// 打开看控制台）：
-  ```js
-  console.log('subtle=', !!crypto.subtle);
-  if (crypto.subtle) crypto.subtle.digest('SHA-256', new Uint8Array([1,2,3]))
-        .then(b=>console.log('digest ok', b.byteLength));
-  ```
-  两个结果分支：
-  - 可用 → 浏览器直接算，导出完整 manifest。
-  - 不可用（预期）→ 走降级方案。
+- 工作台导出的 manifest.json 中，`files[]` 每条只填 `path` 与 `bytes`，`sha256` **留空**。
+- 浏览器侧零加密依赖，纯 FileReader/Blob/zip 即可导出。
+- 浏览器自算哈希的历史探针（crypto.subtle/T1）仅作调研记录，**不再作为方案分支、不阻塞 P1**。
 
-### 5.3 降级方案（不依赖浏览器加密，推荐为 P1 主路径）
+### 5.3 定稿主路径：bridge finalize 回填（W1）
 
-既然契约的设备侧校验本就由 `tools/bridge.js`（Node，已能 sha256）在部署时做，P1 导出**不强行在浏览器算哈希**：
+哈希与部署统一由 `tools/bridge.js`（Node，crypto 已验证可用）负责：
 
-1. 工作台导出**包描述目录**：manifest.json（files[] 的 path/bytes **先填占位、sha256 留空**）+ recipe.json + assets png。
-2. 新增/扩展 `tools/bridge.js` 一个 `finalize --pkg <dir>` 子命令：Node 遍历 files[]，对每个 path 真实读文件算 sha256 与 bytes，回填 manifest.json，再走既有 deploy 流程。
-3. 这样浏览器侧零加密依赖、纯 FileReader/Blob 下载即可导出；哈希与部署由同一 Node 工具负责，和契约 4.2 的"PC 侧预校验"天然衔接。
-4. 若 T1 验证浏览器可用，可作为**可选**"导出即带哈希"的加速，但不强依赖。
-
-> 这条降级同时规避了 localStorage 存大素材、浏览器 blob 下载兼容性等一堆问题：导出是"下载目录/zip"，素材在导出时才落盘。
+1. 工作台导出**包（zip）**：manifest.json（files[] 的 path/bytes 填好、sha256 留空）+ recipe.json + assets png。
+2. 新增 `tools/bridge.js` 的 `finalize --pkg <dir>` 子命令：Node 遍历 files[]，对每个 path 真实读文件算 sha256 与 bytes，回填 manifest.json 的 sha256，再走既有 deploy 流程（契约 4.2）。
+3. 浏览器侧零加密依赖；哈希与部署由同一 Node 工具负责，和契约"PC 侧预校验"天然衔接。
+4. 浏览器导出 zip 同时规避 localStorage 存大素材、blob 下载兼容性等问题：素材在导出时才落盘。
 
 ### 5.4 bound/draft/missing 的 UI 体现
 
@@ -211,14 +201,13 @@ element = {
 | contain 不拉伸 | 960×540 图导入 2772 画布，断言 drawImage 的目标尺寸不等于铺满（留边） |
 | 几何校验 | 竖屏图导入横屏 profile 被拒；1280×720 告警分支 |
 | 导出 manifest 结构 | files[] 路径白名单、recipe.json 计入、assets 前缀按 profile、bound/draft/missing 计数正确 |
-| 导出占位哈希 | 浏览器不可算时 sha256 留空、bytes 正确，finalize 可回填 |
+| 导出占位哈希 | 浏览器侧 files[] 只填 path/bytes、sha256 留空；Node finalize 可正确回填 sha256 |
 
 | 必须真人点测（DOM 模拟覆盖不了） | 说明 |
 |---|---|
-| file:// 下 crypto.subtle 可用性 | T1 探针实跑 |
-| webkitdirectory 导入会话目录 | T2 |
+| webkitdirectory 导入会话目录 | T2（T1 crypto.subtle 已不作分支，不阻塞） |
 | 画布 contain 视觉效果、标注手感 | 真人在真实浏览器拖拽取点 |
-| 导出 zip/目录在真机/模拟器的落盘观感 | 走 bridge deploy 端到端验 |
+| 导出 zip → finalize → deploy 在模拟器的端到端观感 | 走现有 deploy 只读校验 |
 
 ---
 
@@ -239,7 +228,7 @@ element = {
 | 风险 | 应对 |
 |---|---|
 | **R-P1 localStorage 容量** | data URL 双端素材（尤其 2772×1280 帧）很快撑爆 5~10MB 配额。应对：帧 dataURL 只在编辑期内存缓存，导出时才落盘；提供"清理未用帧 dataURL"；长期靠采集帧（960×540 小图）为主，真机大帧按需 |
-| **R-P2 file:// crypto.subtle 不可用** | 已按降级方案：浏览器不依赖加密，哈希交给 bridge finalize（Node）；T1 探针先验证 |
+| **R-P2 浏览器哈希限制（已定规避）** | W1 已定：浏览器不算 sha256，file:// crypto.subtle 不可靠不依赖；哈希统一由 bridge finalize（Node）回填。浏览器侧零加密依赖 |
 | **R-P3 老用户数据兼容** | 旧 v3 key 不删 + 备份 + 一键回退；真机 profile 坐标语义不变（不拉伸）保证老资产不失效 |
 | **R-P4 webkitdirectory 兼容性** | T2 探针确认；不支持则退化为手动多选（方式 A），不阻塞 |
 | **R-P5 contain 与标注手感** | 留白偏移叠加到 xy()，真实像素坐标还原靠真人点测；必要时画布 CSS 缩放、标注映射回原生像素 |
@@ -266,4 +255,4 @@ element = {
 - 本方案是 `WORKBENCH-ENGINE-SPEC.md` 7.3「工作台最小改动清单」的**落地展开**，不新增与契约冲突的字段；manifest/files/profile/bound-draft-missing 一律按 `RECIPE-PACKAGE-CONTRACT`。
 - 采集帧导入格式按 `WORKBENCH-RECORD-SPEC` 的 session-manifest/frames（NNN.png）。
 - 不改 `src/`、不改现引擎 build、不碰设备 recipes/ 已有包。
-- 不确定项 T1/T2 与待拍板 W1~W5 落地前需小乔/用户确认。
+- W1~W5 已拍板（见 7.3）；T1（crypto.subtle）不作分支仅作记录、不阻塞。仅 T2（webkitdirectory）为后续 P1.x 前需验证项。
