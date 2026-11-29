@@ -262,6 +262,15 @@ recording --capture:<scene>:retry（主动作废重录）-> 同上
 - **v1 不做 intent/am 自动拉起 AutoJs6**：未验证的隐式启动不进 v1，代码里预留启动接口位；后续用独立探针确认 AutoJs6 intent 启动可行后再补。这不违反红线——禁令针对拉起游戏 `com.sanguosha.mjz.mi`，拉起 AutoJs6 自身不在禁止范围。
 - **崩溃恢复**：引擎异常退出后心跳停摆，会话 manifest 停留 recording；引擎被手动/自启重新拉起时，看门狗把"无引擎归属的 recording"标记为 failed（不自动续录、不自动 retry），等待 PC 处置（见 6.2）。
 
+### 5.5 serial 与 instanceId（2026-11-28 补充，主定义在桥接 spec）
+
+- 采集子命令的 `--serial` 校验与实例派生规则**完全沿用** `docs/WORKBENCH-BRIDGE-SPEC.md` 4.1~4.3，本 spec 不重复定义：
+  - serial 同时接受两种等价形态——`emulator-<N>` 与 `127.0.0.1:<adb口>`；后者按"adb 口 = 控制台口 + 1"换算 N = adb口 − 1。
+  - 两种形态派生**同一个** `ld-<N>`（如 `emulator-5554` 与 `127.0.0.1:5555` 都得 `ld-5554`），与设备 instance.txt 逐字一致，不因重启后 serial 形态漂移而生成第二个 id。
+  - 无法识别的 serial（真机序列号等）明确报错，不猜测。
+- 影响落点：`_bridge/<instanceId>/capture/<sceneId>/<sessionId>/` 与设备侧 capture/、capture-task.txt、capture-heartbeat.txt、capture-receipts/ 全部以这个稳定 instanceId 命名空间隔离；同一物理实例无论以哪种 serial 连入，历史会话与状态都聚合在同一目录，不分裂。
+- 设备侧 runtime 以 instance.txt 为校验依据；bridge 派生 id 与该文件不一致时应告警并拒绝写入，避免新建出第二个命名空间。
+
 ---
 
 ## 6. 失败状态与重录语义（用户硬需求）
@@ -329,7 +338,7 @@ recording --capture:<scene>:retry（主动作废重录）-> 同上
 ### 9.2 v1 验收闭环（全程不点游戏）
 
 0. 手动启动一次采集 bundle，确认 capture-heartbeat.txt 每 3 秒刷新；停掉引擎后 `capture start` 应退出 9 且不留下令牌文件。
-1. PC `capture start --serial emulator-5554 --scene mail` → 生成 rid、写四段令牌，球显示"邮件 · 000"进入 recording，bridge 只按该 rid 收到回执；引擎未消费前重发**同一 rid 令牌**幂等成功、发不同令牌（含同命令新 rid）退出 2 且原令牌不变。
+1. PC `capture start --serial emulator-5554 --scene mail`（或同一实例以 `127.0.0.1:5555` 连入，见 5.5）→ 生成 rid、写四段令牌，球显示"邮件 · 000"进入 recording，bridge 只按该 rid 收到回执；引擎未消费前重发**同一 rid 令牌**幂等成功、发不同令牌（含同命令新 rid）退出 2 且原令牌不变。两种 serial 形态下派生的 instanceId 均为 `ld-5554`、落盘目录一致。
 2. 用户在游戏里逐步操作，每步点一次球，产生 001.png…NNN.png 与 toast 反馈；root screencap 回读校验全部 960×540。
 3. 人为制造一次失败条件（如撤销 root 授权或令 screencap 失败）→ 球变红 failed；`capture retry` → 回执 `retry` 字段带齐新旧 sessionId，旧会话进 `_discard`、新会话 001 重计。
 4. 正常操作后 `capture stop` → manifest=closed、球收，stop 回执 state=closed。

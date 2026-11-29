@@ -13,7 +13,7 @@
 1. **传输主干推荐 a) adb 文件管道**：截帧 `exec-out screencap` 上行、配方 `adb push` 下行、控制走现有 `autotask.txt` 3 秒心跳、状态用 `adb pull` 命令式回传。模拟器场景 adb 走 127.0.0.1 本地口，不依赖局域网/防火墙/谷歌服务，设备侧**零新增网络代码**。
 2. **工作台保持纯 HTML/JS 双击离线，不加任何 adb/网络能力**；所有桥接逻辑收进一个独立 Node CLI（建议 `tools/bridge.js`），与 `tools/build.js` 同风格。
 3. 三条数据流全部走文件，不要常驻服务：电脑端 CLI 按需调用，模拟器侧 AutoJs6 只做本地文件读写，复用现有心跳与日志机制。
-4. 多开实例 id 由 adb serial 派生（`emulator-5554` → `ld-5554`），CLI 部署时写 `instance.txt`，状态/截图按实例命名空间隔离。
+4. 多开实例 id 由 adb serial 派生：同一实例的 `emulator-5554` 与 `127.0.0.1:5555` 两种形态经"adb 口=控制台口+1"换算得到同一 `ld-5554`（4.2/4.3）；CLI 部署时写 `instance.txt`，状态/截图按实例命名空间隔离，不因 serial 形态变化而分裂。
 5. 配方包采用**版本化目录 + current.txt 指针**部署（对引擎 spec D3 的细化调整，理由见 7.2），支持原子切换与一键回退。
 6. MVP 验收闭环不含任何点击：`adb 抓帧 → 工作台(或夹具)产出包 → CLI push → 回读哈希一致 → 设备端只读校验脚本通过`。
 7. 本方案与 R1（模拟器 OCR 可用性）**完全解耦**：桥接只用 screencap 和文件传输，不需要 OCR；可与 OCR 只读探针并行推进，互不阻塞。
@@ -136,16 +136,30 @@
 
 ### 4.1 端口与发现
 
-- 雷电实例控制台口 5554/5556/5558…，对应 adb 口 5555/5557/5559…，adb serial 表现为 `emulator-5554`、`emulator-5556`（群内已验证首实例 emulator-5554）。
-- 发现入口统一是 `adb devices -l`，CLI 过滤 `emulator-*`；**不硬编码 5554**——实例启动顺序变化会改端口映射（R-B3）。
+- 雷电实例控制台口 5554/5556/5558…，对应 adb 口 5555/5557/5559…（**约定：adb 口 = 控制台口 + 1**）。
+- 同一台实例的 adb serial 有**两种等价形态**，且重启后形态可能漂移：
+  - `emulator-5554`（控制台口数字），或
+  - `127.0.0.1:5555`（adb 口数字）；2026-11-27 实测为前者、2026-11-28 同机重启后实测为后者。
+- 发现入口统一是 `adb devices -l`，CLI 的 serial 解析同时匹配两类：`^emulator-(\d+)$` 与 `^(\d+\.\d+\.\d+\.\d+):(\d+)$`，state 仍取输出第二列；**不硬编码端口、不依赖形态**——实例启动顺序与连接形式都会变（R-B3）。
 - `bridge.js instances` 输出：serial、派生 instanceId、连接状态、一次 screencap 探得的帧几何。
 
-### 4.2 【推荐 B2】实例 id 规则
+### 4.2 【推荐 B2】实例 id 规则（双形态等价）
 
-- 由 serial 确定性派生：`emulator-5554` → `ld-5554`（取控制台口，正则 `^emulator-(\d+)$`），同机重启稳定、无需人工命名。
-- 可选友好名映射：`tools/bridge-instances.json`（本地配置，不进配方包）把 serial 映射到别名（如 `ld-5554=大号`、`ld-5556=小号`），仅用于 CLI 展示与日志目录。
+- 派生目标：同一物理实例在两种 serial 形态下必须得到**同一个** instanceId，不能产生第二个 id。
+- 换算到统一的"控制台口数字 N"：
+  - `emulator-<N>`（如 `emulator-5554`）→ 直接取 N=5554；
+  - `127.0.0.1:<adb口>`（如 `127.0.0.1:5555`）→ 按"adb 口 = 控制台口 + 1"反推 N = adb口 − 1 = 5554。
+- instanceId = `ld-<N>`：两种形态都得 `ld-5554`，与设备上已写入的 instance.txt 一致（见 4.3 一致性约束）。
+- 其他 serial（真机序列号、无法识别的串）**明确报错退出，不猜测、不生成 id**（真机序列号本就不走本桥接的派生规则）。
+- 可选友好名映射：`tools/bridge-instances.json`（本地配置，不进配方包）把 instanceId 映射到别名（如 `ld-5554=大号`、`ld-5556=小号`），仅用于 CLI 展示与日志目录。
 - CLI 部署时把 instanceId 写入设备 `/sdcard/Download/autosgs-logs/instance.txt`（单行、ASCII、受控字符 `^[a-z0-9-]+$`）；引擎启动读它做状态文件命名空间（引擎 spec 1.5 的悬空子项，此处明确**责任方=CLI**）。
 - profile id 与 instance id 是两层：同分辨率实例共享配方 profile `emu-ld-960x540`；instance id 只隔离运行时状态，不进配方数据。
+
+### 4.3 serial 形态漂移与一致性（2026-11-28 实测补充）
+
+- 现象：同一台雷电重启后，`adb devices` 的 serial 由 `emulator-5554` 变为 `127.0.0.1:5555`；旧实现只认 `emulator-*` 导致 `instances` 直接报"未发现模拟器"。已按 4.2 双形态等价修复。
+- 硬约束：设备侧 runtime 以 instance.txt 内的 `ld-XXXX` 为校验依据；bridge 派生 id 必须与该文件**逐字一致**。两种 serial 形态换算后得到同一 N、同一 `ld-<N>`，历史会话目录、instance.txt、状态文件三者始终对得上，不因连接形式变化而分裂。
+- 几何探测（960×540 横屏校验）逻辑与 serial 形态无关，保持不变。
 
 ---
 
@@ -252,7 +266,7 @@
 | 编号 | 决策点 | 推荐（已采纳） | 备选 |
 |---|---|---|---|
 | B1 | 传输主干 | adb 本地管道全包（截帧/下行/回传/令牌） | 引入 HTTP 或沿用 8099 主干 |
-| B2 | 多开实例 id | serial 派生 `ld-<控制台口>` + 可选本地别名映射文件，CLI 写 instance.txt | 人工命名/用雷电 dnplayer 序号 |
+| B2 | 多开实例 id | serial 派生 `ld-<控制台口>`，双形态等价（emulator-<N> 与 127.0.0.1:<N+1> 得同 id）+ 可选本地别名映射文件，CLI 写 instance.txt | 人工命名/用雷电 dnplayer 序号 |
 | B3 | D3 部署结构调整 | 版本化目录 + current.txt 指针（原子切换/回退） | 固定目录原地覆盖 |
 | B4 | 采帧节奏 | MVP 手动单抓；定时 watch 仅 CLI 可选、≥2s、设备无常驻 | 设备侧常驻定时采帧 |
 | B5 | 状态查看 | CLI pull + 终端摘要，后续可选静态 HTML 报告；不做实时/常驻服务 | 工作台实时面板/HTTP 推送 |
@@ -277,7 +291,7 @@
 | 编号 | 决策 | 拍板结果 |
 |---|---|---|
 | B1 | 传输主干 | 采纳：adb 本地管道全包（截帧/下行/回传/令牌），设备侧零新增网络代码；8099/log_server 维持 pc.txt 可选遗留，不进主干；HTTP 服务与 VSCode 插件方案不引入 |
-| B2 | 多开实例 id | 采纳：serial 派生 `ld-<控制台口>`（正则 `^emulator-(\d+)$`），CLI 部署写 instance.txt（白名单 `^[a-z0-9-]+$`），别名走不进 git 的 `tools/bridge-instances.json` 本地配置；发现只认 `adb devices`，禁止硬编码端口 |
+| B2 | 多开实例 id | 采纳：serial 派生 `ld-<控制台口>`，CLI 部署写 instance.txt（白名单 `^[a-z0-9-]+$`），别名走不进 git 的 `tools/bridge-instances.json` 本地配置；发现只认 `adb devices`，禁止硬编码端口。2026-11-28 实测同机重启后 serial 漂移为 `127.0.0.1:<adb口>`，按 4.2/4.3 补双形态等价：`emulator-<N>` 与 `127.0.0.1:<N+1>` 必须派生同一 `ld-<N>` |
 | B3 | D3 部署结构调整 | 采纳：版本化目录 `recipes/pkg-<时间戳>/` + `current.txt` 指针，暂存→回读校验→同 fs 改名→tmp+rename 原子切指针；一条命令回退，保留最近 3 个包；包内 schema 与引擎 spec 一字不动 |
 | B4 | 采帧节奏 | 采纳：MVP 手动单抓；定时 `--watch` 仅作 CLI 可选增强，默认间隔 ≥2s，设备侧无常驻采帧 |
 | B5 | 状态查看 | 采纳：CLI 命令式 pull + 终端摘要，后续可选本地静态 HTML 报告；不做工作台实时面板、常驻服务或 WebSocket 推送 |
