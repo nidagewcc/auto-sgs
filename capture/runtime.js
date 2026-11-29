@@ -4,7 +4,7 @@
     var CAP = ROOT + '/capture', TASK = ROOT + '/capture-task.txt';
     var HEART = ROOT + '/capture-heartbeat.txt', INSTANCE = ROOT + '/instance.txt';
     var TX = ROOT + '/capture-tx.json', RECEIPTS = ROOT + '/capture-receipts';
-    var current = null, dir = null, disposed = false, ball = null, stopView = null, boxView = null, recoveryLocked = false;
+    var current = null, dir = null, disposed = false, ball = null, boxView = null, ballLp = null, recoveryLocked = false;
     var mutex = new java.util.concurrent.locks.ReentrantLock();
     var main = new android.os.Handler(android.os.Looper.getMainLooper());
     var wm = context.getSystemService(android.content.Context.WINDOW_SERVICE);
@@ -28,12 +28,24 @@
         var fmt = new java.text.SimpleDateFormat('yyyyMMdd-HHmmss');
         return String(fmt.format(new java.util.Date())) + '-' + ('0000' + Math.floor(Math.random() * 1679616).toString(36)).slice(-4);
     }
-    function label() { return current ? current.sceneId + ' · ' + ('00' + current.frameCount).slice(-3) : '采集'; }
     function paint() { main.post(new java.lang.Runnable({run:function () {
         if (!ball || disposed) return;
-        ball.setText(recoveryLocked || (current && current.state === 'failed') ? '失败' : label());
-        ball.setBackgroundColor(android.graphics.Color.parseColor(recoveryLocked || (current && current.state === 'failed') ? '#a03030' : current ? '#375f4c' : '#444444'));
+        var shape = new android.graphics.drawable.GradientDrawable();
+        shape.setShape(android.graphics.drawable.GradientDrawable.RECTANGLE);
+        shape.setCornerRadius(px(10));
+        shape.setColor(android.graphics.Color.parseColor(recoveryLocked || (current && current.state === 'failed') ? '#a03030' : current && current.state === 'recording' ? '#375f4c' : '#666666'));
+        ball.setBackground(shape);
     }})); }
+    // UI visibility must be acknowledged before screencap; never capture on timeout.
+    function setBallVisible(visible) {
+        var latch = new java.util.concurrent.CountDownLatch(1), error = null;
+        var accepted = main.post(new java.lang.Runnable({run:function () {
+            try { if (!boxView || disposed) throw new Error('capture window unavailable'); boxView.setVisibility(visible ? android.view.View.VISIBLE : android.view.View.INVISIBLE); }
+            catch (e) { error = e; } finally { latch.countDown(); }
+        }}));
+        if (!accepted || !latch.await(3, java.util.concurrent.TimeUnit.SECONDS)) throw new Error('capture window visibility timeout');
+        if (error) throw error;
+    }
     function markFailed(reason) {
         if (current && current.state === 'recording') {
             current = captureState.fail(current, reason, now());
@@ -109,7 +121,14 @@
         };
     }
     function retry(scene, parsed, token) {
-        if (recoveryLocked || !current || current.sceneId !== scene || ['recording', 'failed'].indexOf(current.state) < 0) throw new Error('no retryable session');
+        if (recoveryLocked) throw new Error('recovery locked');
+        captureProtocol.sceneId(scene);
+        // Recheck all scenes even when memory has a session: retry must never guess
+        // which session to move after a restart or when another scene is active.
+        var candidates = findActiveSessions();
+        if (candidates.length !== 1 || candidates[0].manifest.sceneId !== scene) throw new Error('no unique retryable session');
+        if (current && (current.sceneId !== scene || current.sessionId !== candidates[0].manifest.sessionId || dir !== candidates[0].path)) throw new Error('current session mismatch');
+        current = candidates[0].manifest; dir = candidates[0].path;
         var base = CAP + '/' + scene, discard = base + '/_discard'; mkdir(discard);
         var freshId = id();
         var tx = { schema: 'sgs-workbench/capture-transaction', schemaVersion: 1, sceneId: scene, instanceId: current.instanceId,
@@ -134,29 +153,63 @@
         if (current.state === 'recording') { current = captureState.close(current, now()); save(current); }
         current = null; dir = null; paint();
     }
-    function pngValid(file) {
+    function pngGeometry(file) {
         var f = new java.io.RandomAccessFile(safe(file), 'r');
         try {
-            if (f.length() < 24) return false;
+            if (f.length() < 24) throw new Error('invalid PNG');
             var sig = [137,80,78,71,13,10,26,10];
-            for (var i = 0; i < sig.length; i++) if (f.readUnsignedByte() !== sig[i]) return false;
-            f.seek(12); if (f.readInt() !== 0x49484452) return false;
-            return f.readInt() === 960 && f.readInt() === 540;
+            for (var i = 0; i < sig.length; i++) if (f.readUnsignedByte() !== sig[i]) throw new Error('invalid PNG');
+            f.seek(12); if (f.readInt() !== 0x49484452) throw new Error('invalid PNG');
+            var width = f.readInt(), height = f.readInt();
+            if (width <= 0 || height <= 0) throw new Error('invalid PNG geometry');
+            return { width: width, height: height };
         } finally { f.close(); }
     }
     function shot() {
         if (!mutex.tryLock()) return;
+        var temp = null, ownedTemp = false;
         try {
-            if (recoveryLocked || !current || current.state !== 'recording') return;
+            if (recoveryLocked || !current || current.state !== 'recording') { toast('未开始采集'); return; }
             var next = captureState.append(current, now());
             var target = dir + '/' + next.frames[next.frames.length - 1].file;
-            safe(target); if (new java.io.File(target).exists()) throw new Error('frame exists');
-            var result = shell('screencap -p ' + target, true);
+            temp = target + '.tmp';
+            safe(target); safe(temp);
+            if (new java.io.File(target).exists() || new java.io.File(temp).exists()) throw new Error('frame or temporary file exists');
+            var result;
+            try {
+                setBallVisible(false);
+                // Allow several display refreshes for SurfaceFlinger to compose the hidden window.
+                sleep(150);
+                ownedTemp = true;
+                result = shell('screencap -p ' + temp, true);
+            } finally {
+                try { setBallVisible(true); }
+                catch (restoreError) {
+                    console.error('悬浮球恢复失败: ' + restoreError);
+                    // A transient UI scheduling failure must not leave the control permanently hidden.
+                    try { setBallVisible(true); } catch (retryError) { console.error('悬浮球再次恢复失败: ' + retryError); }
+                    throw restoreError;
+                }
+            }
             if (result.code !== 0) { markFailed('capture'); return; }
-            if (!pngValid(target)) { markFailed('geometry'); return; }
-            save(next); current = next; paint(); toast('已存 ' + ('00' + current.frameCount).slice(-3));
+            var geometry = pngGeometry(temp);
+            if (geometry.width !== 960 || geometry.height !== 540) {
+                var rejected = captureState.frameRejected(current, now(), geometry.width, geometry.height);
+                save(rejected); current = rejected;
+                console.warn('截图尺寸不符，已拒绝本帧: ' + geometry.width + 'x' + geometry.height); toast('截图尺寸不符，请切换横屏'); return;
+            }
+            safe(target); safe(temp);
+            if (new java.io.File(target).exists() || !new java.io.File(temp).renameTo(new java.io.File(target))) throw new Error('frame rename failed');
+            ownedTemp = false;
+            save(next); current = next; paint(); toast(current.sceneId + ' 已存 ' + ('00' + current.frameCount).slice(-3));
         } catch (e) { console.error('采集失败: ' + e); markFailed('io'); }
-        finally { mutex.unlock(); }
+        finally {
+            if (ownedTemp && temp) {
+                try { safe(temp); var tmpFile = new java.io.File(temp); if (tmpFile.exists() && (!tmpFile.isFile() || !tmpFile.delete())) throw new Error('temporary frame cleanup failed'); }
+                catch (cleanupError) { console.error('临时截图清理失败: ' + cleanupError); markFailed('io'); }
+            }
+            mutex.unlock();
+        }
     }
     function cleanReceipts() {
         safe(RECEIPTS);
@@ -196,7 +249,7 @@
         } catch (e) {
             console.error('采集轮询异常: ' + e);
             if (new java.io.File(TX).exists()) { recoveryLocked = true; console.error('需人工恢复: ' + TX); paint(); }
-            else markFailed('io');
+            else if (!parsed || parsed.command !== 'retry') markFailed('io');
             // A retained transaction may already be committed; only reconciliation
             // can decide its outcome. Never publish an error that contradicts it.
             if (!new java.io.File(TX).exists()) {
@@ -206,27 +259,36 @@
         }
         finally { mutex.unlock(); }
     }
-    function recoverInterrupted() {
-        var scenes = files.listDir(CAP) || [], recovered = [];
+    function findActiveSessions() {
+        safe(CAP);
+        var instance = String(files.read(safe(INSTANCE))).trim();
+        if (!/^ld-\d+$/.test(instance)) throw new Error('invalid instance id');
+        var scenes = files.listDir(CAP), recovered = [];
+        if (!scenes) throw new Error('cannot list capture directory');
         for (var i = 0; i < scenes.length; i++) {
             var scene = String(scenes[i]);
             try { captureProtocol.sceneId(scene); } catch (ignored) { continue; }
             var scenePath = CAP + '/' + scene; safe(scenePath);
             if (!new java.io.File(scenePath).isDirectory()) continue;
-            var sessions = files.listDir(scenePath) || [];
+            var sessions = files.listDir(scenePath);
+            if (!sessions) throw new Error('cannot list scene directory: ' + scenePath);
             for (var j = 0; j < sessions.length; j++) {
                 var session = String(sessions[j]);
                 if (!/^\d{8}-\d{6}-[a-z0-9]{4}$/.test(session)) continue;
                 var path = scenePath + '/' + session, manifestPath = path + '/session-manifest.json';
                 safe(path); safe(manifestPath);
-                if (!new java.io.File(manifestPath).isFile()) continue;
+                if (!new java.io.File(path).isDirectory() || !new java.io.File(manifestPath).isFile()) throw new Error('missing session manifest: ' + path);
                 var m = JSON.parse(String(files.read(manifestPath)));
-                if (m.schema !== 'sgs-workbench/capture-session' || m.sceneId !== scene || m.sessionId !== session) throw new Error('invalid session manifest');
-                if (m.state === 'recording') recovered.push({ manifest: m, path: path });
+                if (m.schema !== 'sgs-workbench/capture-session' || m.schemaVersion !== 1 || m.sceneId !== scene || m.sessionId !== session || m.instanceId !== instance || !Array.isArray(m.frames) || m.frameCount !== m.frames.length || ['recording', 'failed', 'closed'].indexOf(m.state) < 0) throw new Error('invalid session manifest: ' + path);
+                if (m.state === 'recording' || m.state === 'failed') recovered.push({ manifest: m, path: path });
             }
         }
+        return recovered;
+    }
+    function recoverInterrupted() {
+        var recovered = findActiveSessions();
         if (recovered.length > 1) throw new Error('multiple interrupted sessions; inspect manually');
-        if (recovered.length === 1) {
+        if (recovered.length === 1 && recovered[0].manifest.state === 'recording') {
             dir = recovered[0].path; current = recovered[0].manifest;
             markFailed('interrupted');
         }
@@ -234,20 +296,37 @@
     function show() {
         var latch = new java.util.concurrent.CountDownLatch(1), error = null;
         main.post(new java.lang.Runnable({run:function () { try {
-            var box = new android.widget.LinearLayout(context);
-            box.setTag('auto-sgs-capture:ball'); box.setOrientation(android.widget.LinearLayout.HORIZONTAL);
-            ball = new android.widget.TextView(context); ball.setText('采集'); ball.setTextColor(android.graphics.Color.WHITE);
-            ball.setGravity(android.view.Gravity.CENTER); ball.setTextSize(12);
-            box.addView(ball, new android.widget.LinearLayout.LayoutParams(px(95), px(48)));
-            stopView = new android.widget.TextView(context); stopView.setText('结束'); stopView.setTextColor(android.graphics.Color.WHITE);
-            stopView.setBackgroundColor(android.graphics.Color.DKGRAY); stopView.setGravity(android.view.Gravity.CENTER);
-            box.addView(stopView, new android.widget.LinearLayout.LayoutParams(px(38), px(48)));
-            ball.setOnClickListener(new android.view.View.OnClickListener({onClick:function () { threads.start(shot); }}));
-            stopView.setOnClickListener(new android.view.View.OnClickListener({onClick:function () { threads.start(function () { mutex.lock(); try { stop(); } finally { mutex.unlock(); } }); }}));
+            var box = new android.widget.TextView(context);
+            box.setText('截图'); box.setTextColor(android.graphics.Color.WHITE);
+            box.setTextSize(14); box.setGravity(android.view.Gravity.CENTER);
+            box.setTag('auto-sgs-capture:ball'); ball = box;
             var lp = new android.view.WindowManager.LayoutParams();
             lp.type = android.os.Build.VERSION.SDK_INT >= 26 ? 2038 : android.view.WindowManager.LayoutParams.TYPE_PHONE;
             lp.format = android.graphics.PixelFormat.RGBA_8888; lp.flags = android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
-            lp.width = -2; lp.height = -2; lp.gravity = android.view.Gravity.TOP | android.view.Gravity.LEFT; lp.x = px(4); lp.y = px(100);
+            lp.width = px(52); lp.height = px(42); lp.gravity = android.view.Gravity.TOP | android.view.Gravity.LEFT;
+            var metrics = context.getResources().getDisplayMetrics(), prefs = context.getSharedPreferences('auto-sgs-capture-ball', 0);
+            var maxX = Math.max(0, metrics.widthPixels - lp.width), maxY = Math.max(0, metrics.heightPixels - lp.height);
+            lp.x = Math.max(0, Math.min(maxX, prefs.getInt('x', maxX - px(6))));
+            lp.y = Math.max(0, Math.min(maxY, prefs.getInt('y', px(100))));
+            ballLp = lp;
+            var sx = 0, sy = 0, bx = 0, by = 0, moved = false;
+            box.setOnTouchListener(new android.view.View.OnTouchListener({onTouch:function (v, event) {
+                var action = event.getAction();
+                if (action === 0) { sx = event.getRawX(); sy = event.getRawY(); bx = lp.x; by = lp.y; moved = false; return true; }
+                if (action === 2) {
+                    var dx = event.getRawX() - sx, dy = event.getRawY() - sy;
+                    if (Math.abs(dx) > px(8) || Math.abs(dy) > px(8)) moved = true;
+                    if (moved) { lp.x = Math.max(0, Math.min(maxX, Math.round(bx + dx))); lp.y = Math.max(0, Math.min(maxY, Math.round(by + dy))); wm.updateViewLayout(v, lp); }
+                    return true;
+                }
+                if (action === 1 || action === 3) {
+                    if (moved) { prefs.edit().putInt('x', lp.x).putInt('y', lp.y).apply(); return true; }
+                    if (action === 3) return true;
+                    threads.start(shot);
+                    return true;
+                }
+                return true;
+            }}));
             lp.setTitle('auto-sgs-capture:ball'); wm.addView(box, lp); boxView = box;
         } catch (e) { error = e; } finally { latch.countDown(); } }}));
         if (!latch.await(3, java.util.concurrent.TimeUnit.SECONDS) || error) throw new Error('无法显示悬浮球: ' + error);
