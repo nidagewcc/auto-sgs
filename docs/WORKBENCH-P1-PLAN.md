@@ -34,7 +34,7 @@
 | 采集帧导入 | 手动多选 PNG 导入到当前 profile 的当前场景；几何比例校验 |
 | 识别物标注 | 在帧上取 point / 框 roi / 框 template / 框 text（沿用 v3 四类识别物），写进当前 profile 的 bindings |
 | bound 闸门 | 每识别物在当前 profile 可标 draft→bound；缺 binding 的 profile 显示 missing |
-| 契约导出 | 导出 zip 包（manifest + recipe.json + assets）；浏览器侧 sha256 留空，由 `bridge finalize`（Node）回填后再 deploy |
+| 契约导出 | 浏览器导出单个 JSON 工程交换文件（`.sgs-pkg.json`，PNG dataURL 内嵌）；Node `bridge finalize --package` 物化目录包 + 回填 sha256，再 deploy |
 | 老数据迁移 | v3 自动迁入真机 profile，坐标语义不变 |
 
 ### 1.2 明确不做（后置）
@@ -147,37 +147,39 @@ element = {
 
 ## 5. 导出对齐契约（manifest + recipe.json + sha256）
 
-### 5.1 导出产物形态
+### 5.1 导出产物形态（2026-11-29 小乔裁定细化）
 
-工作台导出**目录包结构**（契约 1.2/4.1）：
+**浏览器导出单个 JSON 工程交换文件**（`.sgs-pkg.json`），而非目录或 zip：浏览器原生无 zip API、`a[download]` 建不了子目录/保证不了多文件同目录（详见 `WORKBENCH-P1-4-FINALIZE-SPEC.md` 第 1 节）。交换文件是工作台↔CLI 内部格式，含 manifest 骨架 + 完整 recipe + assets 裁剪图（base64 dataURL 内嵌），PNG 不进 localStorage。
+
+浏览器侧职责：组装交换对象并 `JSON.stringify` 后用现有单文件 `download()` 落盘；**不做哈希、不打包、不多文件下载**。
 
 ```
-<导出目录>/
-  manifest.json
-  recipe.json
-  assets/<profileId>/<...png>
+<导出文件>/
+  <packageId>.sgs-pkg.json     # 内部交换格式，非契约目录包
+    manifest:  schema/schemaVersion/packageId/profiles/scenes（files 由 Node finalize 按物化结果重建，浏览器无需给）
+    recipe:    完整 recipe.json 对象
+    assets:    { "emu-ld-960x540/<id>.png": "data:image/png;base64,..." }
 ```
 
-- recipe.json = 当前所有 sections/scenes 的端无关外壳 + 各 scene 的端无关 fields（id/name/section/consumes/description）+ elements（逻辑 id/label/kind/text）+ steps。
-- assets/<profileId>/ = 该 profile 下所有 `kind=template` 且已 bound 的元素的裁剪图（从绑定帧的 rect 裁剪 PNG）。
-- manifest.json = 契约 2.1 字段：schema/schemaVersion/packageId/exportedAt/profiles/scenes（含每 scene 每 profile 的 bound/draft/missing）/files[]。
+- 契约合法的**目录包**（manifest.json + recipe.json + assets/<profileId>/*.png）由 Node finalize 在 `--out` 物化，不由浏览器产出。
 
 ### 5.2 sha256 计算（已定稿，W1）
 
 **浏览器侧不计算 sha256**。`crypto.subtle` 要求安全上下文（https/localhost），file:// 双击打开时多数浏览器 `window.crypto.subtle` 不可靠，W1（小乔 2026-11-29 拍板）已定不依赖它。
 
-- 工作台导出的 manifest.json 中，`files[]` 每条只填 `path` 与 `bytes`，`sha256` **留空**。
-- 浏览器侧零加密依赖，纯 FileReader/Blob/zip 即可导出。
+- 交换文件里浏览器**无需可靠给 files**：路径集合、sha256、bytes 均由 Node finalize 按实际物化结果（recipe.json + 解码出的 assets 文件）重建并回填，浏览器漏列/多列不影响。
+- 浏览器侧零加密依赖、零 zip、零多文件下载。
 - 浏览器自算哈希的历史探针（crypto.subtle/T1）仅作调研记录，**不再作为方案分支、不阻塞 P1**。
 
-### 5.3 定稿主路径：bridge finalize 回填（W1）
+### 5.3 定稿主路径：bridge finalize 物化 + 回填（W1）
 
-哈希与部署统一由 `tools/bridge.js`（Node，crypto 已验证可用）负责：
+产物物化与哈希统一由 `tools/bridge.js` 的 `finalize` 负责（Node，crypto 内置、零依赖）：
 
-1. 工作台导出**包（zip）**：manifest.json（files[] 的 path/bytes 填好、sha256 留空）+ recipe.json + assets png。
-2. 新增 `tools/bridge.js` 的 `finalize --pkg <dir>` 子命令：Node 遍历 files[]，对每个 path 真实读文件算 sha256 与 bytes，回填 manifest.json 的 sha256，再走既有 deploy 流程（契约 4.2）。
-3. 浏览器侧零加密依赖；哈希与部署由同一 Node 工具负责，和契约"PC 侧预校验"天然衔接。
-4. 浏览器导出 zip 同时规避 localStorage 存大素材、blob 下载兼容性等问题：素材在导出时才落盘。
+1. 浏览器导出交换文件 `.sgs-pkg.json`（见 5.1）。
+2. `node tools/bridge.js finalize --package <交换文件> --out <空目录>`：物化契约目录（写 recipe.json、dataURL 解码 PNG 到 `assets/<profileId>/`）→ Node crypto 逐条回填 sha256/bytes → **直接复用现有 `bridge-package.validate` 跑全套契约校验**（不重写第二套）→ 原子写最终 manifest.json。
+3. finalize 的 `--out` 目录即 `deploy --package` 的输入，复用 Gate1 部署链。
+4. 浏览器侧零加密/零打包依赖；物化、校验、部署由同一套 CLI 负责。完整步骤、退出码、测试见 `WORKBENCH-P1-4-FINALIZE-SPEC.md`。
+4. 单 JSON 交换文件同时规避 localStorage 存大素材问题：PNG dataURL 只在导出瞬间生成、不存 localStorage，最终物化与落盘由 Node finalize 完成。
 
 ### 5.4 bound/draft/missing 的 UI 体现
 
@@ -201,13 +203,13 @@ element = {
 | contain 不拉伸 | 960×540 图导入 2772 画布，断言 drawImage 的目标尺寸不等于铺满（留边） |
 | 几何校验 | 竖屏图导入横屏 profile 被拒；1280×720 告警分支 |
 | 导出 manifest 结构 | files[] 路径白名单、recipe.json 计入、assets 前缀按 profile、bound/draft/missing 计数正确 |
-| 导出占位哈希 | 浏览器侧 files[] 只填 path/bytes、sha256 留空；Node finalize 可正确回填 sha256 |
+| 导出 files 重建 | 浏览器无需给 files；Node finalize 按物化结果重建 files[] 并回填 sha256/bytes，漏列/多列被纠正 |
 
 | 必须真人点测（DOM 模拟覆盖不了） | 说明 |
 |---|---|
 | webkitdirectory 导入会话目录 | T2（T1 crypto.subtle 已不作分支，不阻塞） |
 | 画布 contain 视觉效果、标注手感 | 真人在真实浏览器拖拽取点 |
-| 导出 zip → finalize → deploy 在模拟器的端到端观感 | 走现有 deploy 只读校验 |
+| 导出交换文件 → finalize 物化 → deploy 在模拟器的端到端观感 | 走现有 deploy 只读校验 |
 
 ---
 
@@ -237,11 +239,11 @@ element = {
 
 | 编号 | 决策点 | 最终结论（已拍板） |
 |---|---|---|
-| W1 | P1 导出是否要求浏览器自算 sha256 | **浏览器不算哈希**：导出包 sha256 留空，新增 `bridge finalize --pkg` 由 Node（已验证 crypto 可用）回填 sha256/bytes，彻底绕开 file:// 下 crypto.subtle 不可用的限制 |
+| W1 | P1 导出是否要求浏览器自算 sha256 | **浏览器不算哈希**：导出交换文件 sha256 留空，新增 `bridge finalize --package` 由 Node（已验证 crypto 可用）物化目录包并回填 sha256/bytes，彻底绕开 file:// 下 crypto.subtle 不可用的限制 |
 | W2 | 模板裁剪在 P1 是否做 | **做**：框选 template ROI → 从绑定帧裁剪导出为 `assets/<profile>/` png，否则契约包无素材、链路不完整 |
 | W3 | 真机 profile 在 P1 是否可标注 | **可查看迁移来的老数据，但本期只读、不录新帧**；模拟器 `emu-ld-960x540` 是标注重点，避免分散 |
 | W4 | steps 编辑 P1 是否保留 | **保留高级区最小编辑，不升级 DSL**（assert/branch/loop 等是后续阶段） |
-| W5 | 导出形态 | **浏览器导出 zip**（manifest 占位哈希 + recipe.json + assets 裁剪图），finalize 回填后走现有 deploy 在模拟器只读校验 |
+| W5 | 导出形态（2026-11-29 小乔裁定细化） | **浏览器导出单个 JSON 工程交换文件**（`.sgs-pkg.json`，manifest 骨架 + recipe + assets PNG 以 dataURL 内嵌）；Node `bridge finalize --package` 物化成契约目录包 + 回填 sha256，再走 deploy。不再打 zip/不多文件下载（浏览器 a[download] 建不了子目录）。详见 WORKBENCH-P1-4-FINALIZE-SPEC.md |
 
 补充约定（小乔同轮拍板）：
 - 实施顺序 P1-1 → P1-4 分步交付、每步独立可验收独立提交、先不 push 待审；一次只做一步，不一口气全改完。
