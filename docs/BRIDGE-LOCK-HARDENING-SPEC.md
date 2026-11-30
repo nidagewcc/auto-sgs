@@ -243,6 +243,20 @@ try { /* 原命令逻辑 */ } finally { lock.release(handle); }
 - 该文件锁只能由人工 `lock release --force` 移除（4.4），移除前打印路径/大小/mtime 供核对。
 - 一次性：旧文件被人工移除后，后续只存在 `.lockd` 目录锁，迁移结束。
 - 锁仍位于 `_bridge/<id>/`；`instance.txt`、serial 双形态派生同一 `ld-<N>` 等上层约定不变。
+- 升级/部署时的完整操作步骤见 **6.1 升级注意事项（旧 .lock → 新 .lockd）**；本节只定义运行期遇到旧文件锁时的程序行为。
+
+### 6.1 升级注意事项（旧 .lock → 新 .lockd）
+
+新旧版本锁格式不同、互不感知，跨版本不能保证互斥，因此升级按以下顺序操作（单人单机，一次做完）：
+
+1. **先停进程再升级**：部署新版前，停止所有正在运行的新旧 bridge 进程（含可能的定时脚本/另开终端里的命令）。旧版只认 `.lock` 文件、新版只认 `.lockd` 目录，两者并行时彼此看不见对方的锁，无法保证同一时刻只有一个命令操作设备。
+2. **清查旧锁残留**：升级前若盘上已有旧 `.lock` 残留（尤其历史上手动删过 `capture.lock`、或发生过强杀的环境），先只读查看：
+   `node tools/bridge.js lock status --serial <serial>`
+   对**确认是残留**的旧锁，再执行（`--lock` 二选一）：
+   `node tools/bridge.js lock release --serial <serial> --lock <capture|deploy> --force`
+   清锁期间不要启动任何 bridge 命令；`--force` 会在 stderr 留审计行（见 4.4）。
+3. **升级后只跑新版**：新版正常路径只产生 `.lockd`，不再产生 `.lock`；运行期若 `.lockd` 因进程崩溃残留，按第 4 节用 `lock release`（默认安全模式仅 ESRCH 才清，活锁需 `--force`）人工处理，acquire 本身永不自动删锁。
+4. 该流程是一次性迁移动作；旧 `.lock` 清干净后，后续环境里只有 `.lockd`，无需重复执行。
 
 ---
 
@@ -282,6 +296,7 @@ mock 方式：`now/isAlive/randomToken` 由 opts 注入；`fsImpl` 注入控制 
 - **不挑文件系统、无硬链接前置**：mkdir/rmdir 在 NTFS、FAT/exFAT、ext4 语义一致；纯 Node 内置 fs/crypto，零第三方依赖。
 - **设备侧 `capture-task.publish-lock`（control.js:52-58，shell `mkdir` 锁）不动**：它在设备文件系统上，生命周期是单次 shell 命令（命令结束即 rmdir），不存在"PC 进程强杀永久残留"问题。v4 与之**同原语（mkdir EEXIST 仲裁 + rmdir 空目录）、同思路**，层级不同（一个防 PC 并发、一个防设备侧令牌发布竞争），点明一致性，避免误改。
 - **TTL 仅提示、不触发任何自动动作**；死锁/坏锁/旧锁一律人工 `lock release`，`--force` 留 stderr 审计行。
+- **升级/发布注意**：旧 `.lock` 文件锁与新 `.lockd` 目录锁互不感知、无跨版本互斥，部署新版前的停进程与旧锁清查步骤见 **6.1 升级注意事项（旧 .lock → 新 .lockd）**，不要在新旧版本进程并存时直接升级。
 - 不新造退出码：锁竞争/无法安全处理统一沿用 **10**，参数用法错误沿用 2，成功 0。
 - 不改 adb 协议、令牌格式、回执机制；锁对上层命令语义透明，调用方仍是 try/finally。
 - TTL、锁目录名、token 字段不进 RECIPE-PACKAGE-CONTRACT（与设备包格式无关），仅本工具内部约定。
