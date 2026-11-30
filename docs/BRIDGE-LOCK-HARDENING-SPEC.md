@@ -1,30 +1,68 @@
-# PC 本地文件锁加固设计（BRIDGE-LOCK-HARDENING-SPEC）
+# PC 本地文件锁加固设计（BRIDGE-LOCK-HARDENING-SPEC，v4：mkdir 目录锁，无自动接管）
 
-- 日期：2026-11-30
+- 日期：2026-11-30（v4 重写）
 - 作者：游戏调研（只设计，不写生产代码）
-- 范围：修复 PC 侧两个本地文件锁在进程被强杀后的永久残留问题。**只涉及 PC（Node CLI）本地锁，不涉及设备、不碰 adb 协议。**
+- 范围：修复 PC 侧两个本地锁在进程被强杀后的永久残留问题。**只涉及 PC（Node CLI）本地锁，不涉及设备、不碰 adb 协议。**
 - 现状依据（已读代码核实）：
   - `tools/bridge-capture-control.js:27-29` 用 `fs.openSync(lock,'wx')` 抢 `_bridge/<id>/capture.lock`，`:77` finally 里 `closeSync+unlinkSync`。
   - `tools/bridge.js:123-131` 的 `_bridge/<id>/deploy.lock` 是完全同款写法、同款隐患。
-  - 设备侧 `capture-task.publish-lock`（control.js:52-58，mkdir 锁）是另一套机制，本次不动（见第 7 节）。
+  - 设备侧 `capture-task.publish-lock`（control.js:52-58，shell `mkdir` 锁）是另一套机制，本次不动（见第 8 节）；v4 与它采用**同一种 mkdir 原语**。
 
 ---
 
-## 0. 结论先行
+## 0. 版本演进与结论先行
 
-1. **根因**：`finally` 只挡得住进程内异常，挡不住强杀（Ctrl+C / 崩溃 / 外部超时终止，真机实测 stop 退出 -1 即此场景）。`wx` 独占锁一旦没被 unlink 就永久占位，之后所有命令在抢锁处 fail(10)，只能人工删文件。
-2. **锁文件从"空文件"升级为"持有者元数据 JSON"**：`{token, pid, action, startedAt}`，让陈旧锁可被识别和安全接管。
-3. **接管判定（PID 活性优先，TTL 仅兜底）**：能证明持有者活着就绝不抢锁。PID 明确死亡（ESRCH）立即接管（任意锁龄）；`kill 0` 正常返回或 EPERM（=能证明存活）时，**无论锁龄多大一律 fail(10)、绝不接管**；只有活性无法确认（未知错误）或坏锁无有效 pid 时，才允许 TTL/mtime 超时兜底接管，未超时仍 fail(10)。安全优先：宁可让"pid 还在但真僵尸"的锁交人工处置，也绝不抢占一个仍活着的进程（避免两个进程并发操作设备）。
-4. **互斥由「硬链接 link 的 EEXIST」单点仲裁，inode 指纹识破调包（v2，取代 v1 的 rename-CAS）**：v1 的 rename 接管存在 TOCTOU 窗口——A 完整走完接管并发布新活锁后，迟到的 B 凭旧判定再 rename 会移走 A 的活锁，造成双持有。v2 规定**唯一能产生新持有者的操作是 `linkSync(myTmp, lockPath)`**：`lockPath` 存在时 link 必原子返回 EEXIST，故任一时刻只有一方 link 成功 = 单一持有者，任何交错都不可能双持。rename 仅用于把陈旧 inode 礼貌腾空留证，且每步用 `stat().ino` 指纹校验，失误可检测、可回滚。
-5. **释放只删自己的锁（协议层面闭合 TOCTOU）**：handle 持有自己的 `ino` 与 token；release 先 `stat` 比 ino、再读内容比 token（纵深防御），不匹配说明锁已被换人，**绝不 unlink**。由于陈旧判定矩阵保证"能证明持有者活着就永不接管"，一个正在 release 的活进程其锁不可能被并发接管，故 stat→unlink 窗口在协议语义上不存在；close/unlink 各自独立 try/catch。
-6. **抽统一模块** `tools/bridge-local-lock.js`（acquire/release），capture.lock 与 deploy.lock 复用同一份，禁止两份拷贝。
-7. 退出码沿用现网：锁竞争/无法接管仍为 **10**，不新造码。
+### 0.1 四版演进（v1/v2/v3 均被证伪，v4 做减法）
+
+| 版本 | 仲裁/接管手段 | 被证伪的点 |
+|---|---|---|
+| 现网 | `openSync('wx')` 空文件 + finally 删 | 强杀/Ctrl+C/崩溃时 finally 不执行，锁文件永久残留，后续命令全 fail(10)，只能人工删 |
+| v1（47fdcd8） | 元数据文件 + `renameSync` 腾空做 CAS | rename 是**无条件路径操作、不校验 inode**，判定与 rename 之间是 TOCTOU 窗口：A 接管发布新活锁后，迟到 B 凭旧判定 rename 移走 A 的活锁，双持 |
+| v2（9dd6a9a） | 硬链接 `linkSync` + inode 指纹 + claim/dead | 4c 的 stat 检查与随后 rename 之间仍有 check-then-act 窗口；B 检查后暂停、A 接管发新锁、B 恢复后无条件 rename 仍移走 A 的活锁，事后 ino 检查不能撤销破坏，POSIX 回滚 rename 还可能覆盖 C；前缀扫描辅助文件还可能误删活进程文件 |
+| v3（未提交，已废弃） | mkdir 目录锁 + ESRCH 自动接管（unlink meta/rmdir 旧目录再 mkdir） | mkdir 创建本身原子，但**自动删除旧死锁目录**的 unlink/rmdir 仍是无条件 check-then-act：A 接管写新活锁后，暂停的 B 醒来会删掉 A 新锁的 meta 再 rmdir，C 即可 mkdir，仍双持 |
+| **v4（本版）** | **mkdir 目录锁，彻底取消自动接管** | —— |
+
+**根因定论**：通用文件系统 API 不存在「仅当路径仍指向某 inode 时才允许删除」的原子条件删除原语。因此**任何由程序自动判断"主人死了我来抢"并删除既有锁的方案，都存在 check-then-act 窗口，无法闭合**。v4 的答案是做减法：自动路径上只允许 mkdir 这一个状态变更，锁的移除只留给①持锁者自己的 release ②人工显式恢复命令。
+
+### 0.2 结论（七条）
+
+1. **锁从文件改为目录**：锁路径是一个目录（`*.lockd`），持有者 `mkdirSync(lockDir)` 成功即持锁；元数据写在目录内 `meta.json`。不用硬链接、不 rename 既有锁、没有锁外散落辅助文件。
+2. **acquire 路径禁止任何 unlink/rmdir/rename 既有锁**：EEXIST 后只做只读判活与报错，**绝不删锁**。自动路径上唯一改变 lockDir 存在性的操作只有 mkdir。
+3. **单持有者不变量可直接证明（无 TOCTOU）**：mkdir 对已存在路径原子返回 EEXIST（文件系统保证、与时序无关），任意时刻至多一个 mkdir 成功者 = 至多一个持有者。因为自动路径根本不存在"检查后动手删别人锁"的动作，所以没有缝可钻。
+4. **死锁不自动抢，只给一键人工清除指引**：ESRCH 确证持有者已死时，acquire 仍返回 code=10，报错明确给出 `bridge lock release` 命令；由人确认后串行执行，天然不存在两个程序抢锁。代价仅是崩溃这种罕见场景多敲一条命令。
+5. **人工恢复双模式**：`lock release` 默认安全模式仅对 ESRCH 死锁清理；活锁/EPERM/活性未知/坏 meta 默认拒绝，确需强清须显式 `--force` 并留 stderr 审计行；非空目录（含未知文件）ENOTEMPTY 一律不动交人工。
+6. **持锁者 release 靠 ino+token 双认证**，不符只告警不删，通过才 unlink meta + rmdir 自己的空目录。
+7. **退出码沿用 10 不新造**；锁仍在 `_bridge/<id>/`；纯 Node 内置 fs/crypto 零第三方依赖；mkdir/rmdir 不挑文件系统（NTFS/FAT/exFAT/ext4 语义一致），无硬链接前置。
+
+### 0.3 设计前提：单人单机（防止后续评审把自动接管加回来）
+
+- 本项目 bridge、采集引擎、工作台等工具**实际只有用户本人在单机上使用，不存在多用户、无高并发场景**（用户 2026-11-30 明确）。锁要防的只有两件实在事：
+  1. **用户自己撞车**：一个终端还在跑 deploy/capture，又在另一终端或定时脚本敲了同类命令，两个进程同时操作一台模拟器、把设备上的包搞乱（概率低但排查烦）。
+  2. **进程崩溃/被强杀后的锁残留**（真机实测的原始 bug）：finally 没执行，锁留在盘上，后续命令全被 fail(10) 挡死。
+- 由此定下的取舍：**程序只负责"同一时刻至多一个持有者"（mkdir 可证明），不负责自动抢占死锁**；崩溃残留靠"检测到 pid 已死 → 提示人敲一条 `lock release`"收口。单人单机下这一下人工确认几乎零成本，却彻底躲开通用文件 API 无解的 check-then-act 时间缝。
+- **明确禁止**：后续评审/实现不得再引入任何形式的自动接管（按 TTL 抢、按 pid 死亡自动删锁、硬链接认领、rename 腾空等均已被 v1/v2/v3 证伪）；也不得为人工恢复命令叠加"锁中锁"或额外互斥原语——人工命令的并发约束由操作流程（见 4.1 前置条件）保证，不是程序要解决的问题。
 
 ---
 
-## 1. 锁文件格式（元数据 JSON）
+## 1. 锁的形态与元数据
 
-锁不再是空文件，创建后写入单行 JSON（原子发布方式见 1.1）：
+### 1.1 目录锁布局
+
+每个实例目录 `_bridge/<id>/` 下两把锁，各自是一个**目录**：
+
+```
+_bridge/<id>/
+  capture.lockd/            # 采集控制锁（start/stop/retry 互斥）
+    meta.json               # 持有者元数据
+  deploy.lockd/             # 部署变更锁（deploy/rollback 互斥、共用）
+    meta.json
+```
+
+- 命名取 **`.lockd` 后缀**（lock + directory），论证：① 与历史 `.lock` **文件**锁同路径下类型不同，后缀让"目录 vs 文件"无歧义；② 遇到同名旧 `.lock` 文件可明确识别为上一代遗留，走迁移提示（第 6 节）而不会与 mkdir 目录混淆；③ `.lockd` 是常见的目录锁表意后缀，可读性好。
+- 目录内正常只有一个 `meta.json`（写 meta 过程中短暂出现 `meta.json.tmp`，见 1.3）。**协议只认知这两个文件名**，出现其他任何文件都视为未知内容，删除路径上遇 ENOTEMPTY 即停止交人工。
+- 不存在任何位于锁目录之外、以锁名为前缀的散落辅助文件，因此**不需要、也不允许入口前缀扫描清理**（v2 已证明那有误删活进程文件的风险）。
+
+### 1.2 meta.json 格式
 
 ```json
 {
@@ -37,270 +75,213 @@
 
 | 字段 | 含义 |
 |---|---|
-| `token` | 每次 acquire 用 `crypto.randomBytes(16).toString('hex')` 生成的随机令牌，释放时校验"锁是自己的" |
-| `pid` | 持有者 Node 进程 id（`process.pid`），用于活性探测 |
-| `action` | 命令名（如 `capture:start`、`deploy`、`rollback`），仅作诊断展示，不参与判定 |
-| `startedAt` | 抢锁成功的 epoch 毫秒，用于 TTL 锁龄计算 |
+| `token` | 每次 acquire 用 `crypto.randomBytes(16).toString('hex')` 生成的随机令牌，release 时校验"锁是自己的" |
+| `pid` | 持有者 Node 进程 id（`process.pid`），用于活性探测与人工恢复指引 |
+| `action` | 命令名，仅诊断/审计，不参与判定（取值见 1.4） |
+| `startedAt` | 抢锁成功的 epoch 毫秒，用于展示锁龄 |
 
-- **action 取值（按实际命令面核实）**：
-  - 采集锁 `capture.lock`：`control.run(action, …)` 的 action 仅 `start` / `stop` / `retry`（bridge-capture-control.js:24-25），写入如 `capture:start`、`capture:stop`、`capture:retry`，仅诊断用。
-  - 部署锁 `deploy.lock`：`deploy` 与 `rollback` 是 bridge.js 的两个**顶层 command**（bridge.js:99），但在 :124-131 走**同一把 `deploy.lock`、同一次 acquire**，action 分别写 `'deploy'` 与 `'rollback'`。二者因此天然互斥——deploy 与 rollback、rollback 与 rollback、deploy 与 deploy 都不能并发，符合"同一实例同一时刻只允许一个设备变更操作"的现网语义。
-  - action 不参与任何判定逻辑，只用于 stderr/审计展示。
+### 1.3 meta 写入与失败回滚（目录已被自己独占）
 
-- 锁文件损坏（非 JSON / 缺字段）视为**不可信陈旧锁**：不当成新鲜锁放行，按第 2 节走"无法读元数据"分支（保守，见 2.4）。
+mkdir 成功意味着该目录由本进程独占，目录内无竞争者，因此：
 
-### 1.1 锁创建的原子性与 Windows 句柄
+1. 在目录内写 `meta.json.tmp`（完整 JSON，flush，关 fd），再 `renameSync(tmp, meta.json)`——rename 目标在自己独占目录内、且目标名固定，读者要么看到完整旧 meta、要么完整新 meta、要么看不到，读不到半写 JSON。
+2. **写 meta 任一步失败必须回滚，绝不留空锁**：best-effort `unlink(meta.json.tmp)`，再 `rmdirSync(lockDir)`（此刻目录应为空）；回滚成功也整体抛 code=10。若 rmdir 回滚本身失败（目录非空等意外），抛错并 stderr 高声告警，交由人工 `lock release` 处理——空锁/坏锁会让所有后来者 code=10，属于 fail-closed，不会产生双持。
 
-其他进程读锁时，只能看到三种状态之一：完整旧锁、完整新锁、看不到锁；**绝不能读到半写的 JSON**。
+### 1.4 action 取值（按实际命令面核实）
 
-1. **同目录写完整临时文件再原子发布**：先在锁所在目录生成唯一临时文件 `myTmp = lockPath + '.tmp-' + myToken`，把完整 JSON 写完并 `flush`、关闭 fd；再用硬链接把它发布到 `lockPath`。第 3 节接管流程还会用到两类辅助名：`.claim-<token>`（认领钉）、`.dead-<token>`（腾空墓碑），均以 `lockPath` 为前缀、同目录同卷。
-2. **发布原语：硬链接 link 是 v2 的硬性前置（不再提供静默兜底）**：
-   - `fs.linkSync(myTmp, lockPath)` 建硬链接：目标 `lockPath` 已存在时**原子返回 EEXIST、绝不静默覆盖**，成功则新名与 `myTmp` 共享同一 inode。这是整个协议唯一的互斥裁判（见第 3 节）。
-   - 成功后 `unlinkSync(myTmp)`，只是删掉同一 inode 的临时别名，锁内容仍由 `lockPath` 引用。
-   - **首次创建与接管发布都禁止用 `renameSync(myTmp, lockPath)`**：POSIX 下 rename 会静默覆盖已存在目标，会绕过 EEXIST 仲裁、破坏单一持有者不变量。rename 仅用于接管时把**陈旧锁**从 `lockPath` 腾空到 `.dead-` 墓碑（此时目标名带 token 唯一、且腾空后还要过 ino 校验与 link 仲裁，见 3.2）。
-   - **文件系统前置条件**：硬链接要求锁目录所在卷支持（NTFS/ext4 等均支持；小乔已在本机 NTFS 用 Node 探针验证 link/ino/rename 全部原语）。模块初始化时做一次 link 能力探测，不支持（如 FAT/exFAT）则**显式报错退出、不静默降级到 wx/rename**——降级路径无法保证 v2 的无竞态不变量，宁可拒绝运行。锁目录固定在项目 `_bridge/<id>/` 下、随仓库位于本地磁盘，正常环境满足该前提。
-3. **初始化窗口必然 fail-closed**：临时文件不叫 `lockPath`，不参与抢锁判定；即便新锁刚 link 发布、JSON 尚未被对端读到，其 mtime/锁龄必然很新，对端一律走 fail(10)，不会被误判成可接管的陈旧锁。
-4. **Windows 句柄顺序（EBUSY 规避）**：写 myTmp 的 fd 在 link 前就关闭；release 阶段 Windows 下若仍有未关 fd，未 close 就 `unlink` 会报 EBUSY，因此必须 **先 `closeSync(fd)`、再 `unlinkSync(lockPath)`**（见第 4 节）。
-5. **不长持 fd**：互斥完全由"`lockPath` 的存在性 + link 的 EEXIST 仲裁 + ino 指纹"保证，元数据写进 myTmp、flush 关 fd 后再 link，无需像现网 `wx` 那样把 fd 长持到命令结束。
+- 采集锁 `capture.lockd`：`control.run(action,…)` 的 action 仅 `start/stop/retry`（bridge-capture-control.js:24-25），写入 `capture:start` / `capture:stop` / `capture:retry`。
+- 部署锁 `deploy.lockd`：`deploy` 与 `rollback` 是 bridge.js 的两个顶层 command（bridge.js:99），但在 :123-131 走**同一把锁、同一次 acquire**，action 分别写 `'deploy'`、`'rollback'`，二者天然互斥。
+- action 不参与任何判定逻辑，只用于 stderr/审计展示。
 
 ---
 
-## 2. 陈旧锁判定与自动接管
+## 2. acquire：mkdir 单点仲裁 + 只读判活（绝不删锁）
 
-### 2.1 acquire 总体流程
+### 2.1 活性探测（只读）
+
+`process.kill(pid, 0)`（不实际发信号）三种结果：
+
+- 抛 **ESRCH** → 系统确证该 pid 不存在 → 持有者已死（死锁）。
+- 正常返回，或抛 **EPERM**（进程存在但无权探测，Windows 常见）→ **证明存活**。
+- 抛其他错误 → 活性**不可确认**。
+
+【pid 复用】Windows pid 可能被复用，规则刻意保守：v4 无论哪种结果都不自动接管，探测结果只用于决定报错措辞与人工恢复建议。
+
+### 2.2 acquire 流程
 
 ```
-acquire(lockPath, {action, ttlMs=120000}):            # 完整六步见 3.2，此处为概览
-  0. 入口 best-effort 清理本 lockPath 关联的 .tmp-/.claim-/.dead- 辅助文件（3.4，失败只告警不阻断）
-  1. 写唯一 myTmp（完整元数据、flush、关 fd）
-  2. linkSync(myTmp, lockPath) 尝试独占发布：
-     - 成功 → 清 myTmp，持锁返回 handle{token,ino}（无竞争快路径）
-     - EEXIST → 锁已存在，进入只读陈旧性判定（2.2/2.3）
-  3. 判定可接管 → 步骤4 inode 指纹认领（link claim 钉 ino + 双重 ino 校验 + rename 腾空留证，3.2）
-  4. 步骤5 再 linkSync(myTmp, lockPath) 仲裁发布：成功持锁；EEXIST 说明被第三者合法抢到 → code=10
-  5. 判定不通过 / 认领任一环 ino 不符 / 仲裁 EEXIST → fail(10)，报错附锁文件绝对路径与人工处置提示
+acquire(lockDir, {action, ttlMs=120000, now, isAlive, randomToken, fsImpl}):
+  步骤1  try mkdirSync(lockDir)
+         - 成功 → 步骤2（无竞争快路径，我是持有者）
+         - EEXIST → 步骤3（只读判活，绝不修改/删除该目录）
+         - 其他错误 → 抛 code=10
+  步骤2  按 1.3 在独占目录内写 meta.json（tmp+rename）；失败回滚 rmdir 并抛 code=10
+         成功 → 返回 handle = {lockDir, token, ino: statSync(lockDir).ino}
+  步骤3  【EEXIST：只读，禁止任何 unlink/rmdir/rename 既有锁】
+         a. st = statSync(lockDir)
+            - 不是目录（是同名旧 .lock 文件）→ 第 6 节迁移分支：code=10 + 人工移除指引
+            - ENOENT（目录刚好消失）→ 回步骤1 重试一次；仍 EEXIST/失败则 code=10
+         b. 读 lockDir/meta.json，结合 isAlive(meta.pid)，按 2.3 矩阵给报错，全部 code=10
+            （无论 ESRCH、存活、未知、坏 meta，acquire 都不删锁，只附恢复命令）
 ```
 
-### 2.2 陈旧性判定（PID 活性优先；TTL 仅在无法证明存活时兜底）
+### 2.3 报错矩阵（所有拒绝路径统一 code=10，附锁目录绝对路径）
 
-**通道 A：PID 明确死亡（快速通道，不等 TTL）**
+| 情形 | 探测/meta 状态 | acquire 行为 | 报错指引 |
+|---|---|---|---|
+| 持有者存活 | kill0 正常返回 | code=10，不删锁 | 提示等待现有命令结束；若确认僵死走人工 `lock release --force` |
+| 无权探测（按存活） | EPERM | code=10，不删锁 | 同上 |
+| **持有者确死（死锁）** | **ESRCH** | **code=10，不删锁** | **明确："检测到死锁，pid=<n> 已不存在，运行 `node tools/bridge.js lock release --serial <serial> --lock <capture\|deploy>` 清除后重试"** |
+| 活性不可确认 | kill0 抛其他未知错误 | code=10，不删锁 | 同上恢复命令；确需强清加 `--force` |
+| meta 损坏/缺失/非 JSON/缺字段 | 无可信 pid | code=10，不删锁 | 恢复命令；空目录可被安全模式直接 rmdir，非空需 `--force`/人工 |
+| 旧格式 `.lock` 文件 | 见第 6 节 | code=10，不删别人文件 | 一次性迁移指引 |
 
-- 用 `process.kill(pid, 0)` 探测（不实际发信号）：
-  - 抛 `ESRCH` → 该 pid 不存在 → **持有者已死，可接管**（强杀场景立刻恢复，无需等满 TTL）。
-  - 抛 `EPERM` → 进程存在但当前用户无权探测 → **视为存活，不接管**（Windows 常见，保守）。
-  - 正常返回 → 存活，不接管。
-  - 其他错误 → 活性"不可确认"，转通道 B。
-- 【风险与边界】Windows pid 可能被复用。规则因此刻意保守：**只在 ESRCH（明确不存在）时走快速通道；能证明 pid 活着（正常返回 / EPERM）就一律不接管、也没有 TTL 兜底**，即便可能是复用后的新进程也宁可保守。TTL 兜底仅在活性"不可确认"（未知错误）或坏锁无有效 pid 时才启用（见通道 B、2.3 矩阵）。
+- 每条 code=10 报错都附：锁目录**绝对路径**、meta 摘要（pid/action/startedAt，可读时）、当前锁龄（`now() - stat.mtimeMs`）。
+- **TTL=120000ms（120s）仅作提示阈值，不触发任何自动动作**：锁龄超 120s 时在报错与 `lock status` 中标注"锁龄偏长，建议核查"。依据保留：现网最长正常命令 <30s（capture 15s 回执 + adb 往返、deploy push + 哈希回读），120s 是 4 倍裕度，只帮人快速发现异常锁。
+- 安全取舍（明确写出）：进程崩溃留下死锁时，v4 不自动恢复，必须人工敲一次 `lock release`。换来的是可证明的单持有者正确性，远比"偶发两个进程同时操作模拟器"划算。
 
-**通道 B：TTL 超时（仅在 PID 活性无法证明时才生效的兜底通道）**
+### 2.4 单持有者不变量证明（v4 的核心）
 
-- 本通道**只在通道 A 无法证明存活时启用**（活性探测抛未知错误、坏锁无有效 pid）；只要通道 A 能确认存活（`kill 0` 正常返回或 EPERM），无论锁龄多大都不进入本通道。
-- 锁龄 = `now() - startedAt`；锁龄 > `ttlMs` → 可接管。
-- 推荐 **TTL = 120000ms（120 秒）**，依据：
-  - 现网最长正常命令 = capture 的 15s 回执等待 + 约 10 次 adb 往返（实测 <25s）；deploy 含小包 push + sha256 回读（实测 <30s）。
-  - 120s 是正常最长命令的约 4 倍裕度，**正常运行的命令绝不会被误判超时**；强杀后若 PID 通道没抓到（如锁损坏、活性未知），最多等 120s 也能自愈。
-
-### 2.3 判定矩阵
-
-最高原则：**能证明持有者活着，就绝不抢锁；TTL 只在无法证明存活时兜底。**
-
-| PID 活性 / 锁类型 | 锁龄 | 结论 |
-|---|---|---|
-| ESRCH（明确死） | 任意 | 接管（快速，不等 TTL） |
-| `kill 0` 正常返回（存活） | 任意（含已超 TTL） | **拒绝，fail(10)，绝不接管** |
-| EPERM（证明存在、无权探测，按存活处理） | 任意（含已超 TTL） | **拒绝，fail(10)，绝不接管** |
-| 活性不可确认（探测抛未知错误） | 已超 TTL | 接管（TTL 兜底） |
-| 活性不可确认（探测抛未知错误） | 未超 TTL | **拒绝，fail(10)**（保守，附路径） |
-| 坏锁 / 缺有效 pid（用文件 mtime 判龄，见 2.4） | mtime 已超 TTL | 接管 |
-| 坏锁 / 缺有效 pid | mtime 未超 TTL | **拒绝，fail(10)** |
-
-- 凡 fail(10) 的报错都附锁文件**绝对路径**，并在"存活/EPERM"分支额外提示：**"若确认该进程已僵死，可人工删除此锁文件后重试"**。
-- 安全代价（明确写出）：若 pid 仍存活但进程已真僵尸（卡死、不工作），本方案**不会自动恢复**，必须人工确认后删锁——这是刻意的安全取舍，避免在无法证明死亡时让两个进程并发操作同一设备（其危害远大于等待人工）。
-- 与旧稿差异：删除原"存活/EPERM + 已超 TTL → 接管"一行。慢设备上 deploy 即便超过 120s，只要进程还活着，第二个命令一律 fail(10)，杜绝并发操作设备。
-
-### 2.4 元数据损坏 / 无法读取
-
-- 锁文件存在但 JSON 解析失败或字段缺失：无法证明持有者存活，也无法算锁龄。
-- 保守策略：**不立即接管**，按 `startedAt` 缺失处理——使用锁文件自身的 mtime 作为锁龄替代值；mtime 超 TTL 才接管，否则 fail(10) 并提示人工检查。
-- 这样最坏情况与"不可确认+未超时"一致，不会因为一个坏文件就贸然接管可能仍在运行的锁。
-
-### 2.5 误接管风险论证
-
-- **能证明存活的锁，零误接管**：`kill 0` 正常返回或 EPERM 都意味着系统确认该 pid 存在，此时无论锁龄多大都 fail(10)，TTL 通道根本不启用。慢设备 deploy 超 120s 也不会被第二个进程抢占，从规则上杜绝了两进程并发操作设备。
-- **唯一可能自动接管活锁的路径**：活性探测抛未知错误（既非 ESRCH 也非 EPERM/正常）且锁龄超 120s，或坏锁 mtime 超 120s。前者要求探测本身异常、且叠加 4 倍裕度的超时；后者针对的是无有效 pid 的损坏文件，已无法对应任何确定进程，120s 兜底是其唯一自愈手段。
-- ESRCH 是系统明确确认"无此 pid"，不存在"报 ESRCH 但进程其实活着"的情形；强杀后通常立即走这条快速通道，无需等 TTL。
-- **刻意保留的安全代价**：pid 存活但进程真僵尸（卡死不工作）时不自动恢复，交人工删锁。这是"安全优先于自愈"的明确取舍——无法证明死亡就不抢，宁可等人，也不制造并发设备操作。
+1. 自动代码路径（acquire）中，**唯一会改变 lockDir 存在性的操作是 `mkdirSync`**；对任何已存在的锁，acquire 只读不写、不删、不改名。
+2. mkdir 对已存在路径**原子 EEXIST 失败**，这是文件系统保证、不依赖时序。因此任意时刻至多一个进程 mkdir 成功，即**至多一个持有者**，数学上不可能双持。
+3. v1/v2/v3 的全部反例都依赖"程序自动删/移走一个既有锁路径"这个动作；v4 把该动作从自动路径中彻底删除，check-then-act 窗口随之消失——没有 act，就没有 TOCTOU。
+4. 持锁者自己的 release（第 3 节）不是接管路径：它只在持锁进程内运行，且有 ino+token 认证；人工 `lock release`（第 4 节）由人串行触发，不在任何自动命令路径上。
 
 ---
 
-## 3. 接管的竞态安全（v2：硬链接认领 + inode 指纹 + link EEXIST 单点仲裁）
+## 3. 持锁者 release（正常路径）
 
-### 3.0 可用原语与文件身份指纹（已在本机 NTFS 用 Node 探针验证）
+handle 持有 `{lockDir, token, ino}`，ino 为 acquire 成功时 `statSync(lockDir).ino`。
 
-| 原语 | 语义 | 在本协议里的角色 |
-|---|---|---|
-| `fs.linkSync(src, newPath)` | 建硬链接；`newPath` 已存在→**原子 EEXIST 失败**；成功则与 `src` 共享同一 inode | **唯一的互斥裁判**：产生新持有者只能靠它 |
-| `fs.statSync(p).ino` | 文件的 inode 号，文件身份指纹 | 硬链接同 ino；rename 移走 + 新建会换 ino，据此识破"锁被调包" |
-| `fs.renameSync(a,b)` | 同卷原子改名；源 `a` 缺失→ENOENT | 仅把陈旧 inode 从 `lockPath` 腾空到墓碑，不当仲裁 |
-| `fs.openSync(p,'wx')` | 目标已存在→EEXIST | 仅能力探测参考，v2 主路径不用它建锁 |
-
-探针实测结论（小乔复核）：硬链接共享 inode；link 目标已存在稳定 EEXIST；接管后新文件 inode 变化可识别调包；rename 源缺失 ENOENT；open wx 已存在 EEXIST。
-
-### 3.1 v1 漏洞复盘（为什么 rename-CAS 不够）
-
-v1 的 3.1 只在"A、B 紧挨着 rename 同一把旧锁"时安全（一方 ENOENT 失败）。但陈旧判定与实际 rename 之间是 **TOCTOU 窗口**：
-
-- A、B 都把旧锁判为可接管。A 完整走完 `rename 旧锁 → link 发布新活锁`；**迟到的 B 仍按旧 inode 的判定结果执行 rename，移走的已是 A 的新活锁**，随后 B 也发布自己的锁 → A、B 双持有，两个进程并发操作设备。
-- release 的"读 token → unlink"同理：读与 unlink 之间锁路径可能被换人，存在误删他人锁的窗口。
-
-根因：rename 不校验"我判定的那个 inode 还是不是当前 lockPath"，且没有一个任何交错下都唯一的仲裁点。v2 用 **inode 指纹校验 + link EEXIST 单点仲裁** 闭合这两个窗口。
-
-### 3.2 新 acquire 协议（无竞态）
-
-记 `myToken = randomToken()`，三个同卷辅助路径：
-- `myTmp    = lockPath + '.tmp-'   + myToken`
-- `claimPath= lockPath + '.claim-' + myToken`
-- `deadPath = lockPath + '.dead-'  + myToken`
-
-```
-acquire(lockPath, {action, ttlMs, now, isAlive, randomToken}):
-  步骤0  入口 best-effort 清理本 lockPath 关联的 .dead-/.claim- 墓碑（3.4，失败只告警不阻断）
-  步骤1  写 myTmp：完整写入 {token:myToken, pid:process.pid, action, startedAt:now()}，flush 并关闭 fd
-  步骤2  linkSync(myTmp, lockPath) 尝试独占发布：
-         - 成功 → unlinkSync(myTmp)（同 inode 的临时别名）→ 持锁
-                  handle = {lockPath, token:myToken, ino: statSync(lockPath).ino}，返回
-         - EEXIST → lockPath 已存在，进步骤3
-         - 其他错误 → 失败 code=10（并清理 myTmp）
-  步骤3  只读陈旧判定（不改锁）：
-         a. cur = statSync(lockPath)，记 currentIno = cur.ino；ENOENT → 回步骤2 重试一次，仍失败 code=10
-         b. 读 lockPath 元数据，按 2.3 矩阵判定：
-            ESRCH(明确死) → 可接管；kill0 正常/EPERM(证明存活) → 一律 code=10；
-            活性未知/坏锁 → 用 cur.mtime 判龄，超 TTL 可接管，否则 code=10
-            （本步只决定"要不要接管"，绝不修改 lockPath）
-  步骤4  原子认领（用 inode 指纹消除 TOCTOU）：
-         a. linkSync(lockPath, claimPath) 钉住"当前"锁 inode：
-            ENOENT（lockPath 已不在）→ 回步骤2 重试一次或 code=10；EEXIST 不应发生(claimPath 带唯一 token)，发生则 code=10
-         b. 校验 statSync(claimPath).ino === currentIno：
-            不等 → 判定后锁已被换人 → unlink claimPath，code=10，绝不碰新锁
-         c. 再校验 statSync(lockPath).ino === currentIno：
-            不等 → unlink claimPath，code=10
-            相等 → renameSync(lockPath, deadPath) 腾空旧名；
-                    rename 后校验 statSync(deadPath).ino === currentIno：
-                     不符 → 尝试 renameSync(deadPath, lockPath) 回滚，code=10
-                     相符 → 腾空成功。旧 inode 仍被 claimPath/deadPath 两个硬链接引用，不丢证
-  步骤5  linkSync(myTmp, lockPath) 发布新锁（最终仲裁点）：
-         - EEXIST → 腾空窗口被第三者合法抢到 → 清理 myTmp/claimPath/deadPath(best-effort) 后 code=10
-                    （对方赢，这是正确互斥，不是错误双持）
-         - 成功 → 持锁；best-effort unlink claimPath、deadPath；
-                  handle = {lockPath, token:myToken, ino: statSync(lockPath).ino}，返回
-  步骤6  任何 code=10 路径都先 best-effort 清理本进程自己创建的 myTmp/claimPath/deadPath，绝不留残
-```
-
-### 3.3 单一持有者不变量（为什么任何交错都不可能双持）
-
-1. **唯一能产生新持有者的操作是 `linkSync(x, lockPath)`**（步骤2 首次、步骤5 接管后发布，都是它）。
-2. `lockPath` 已存在时，link **必然原子 EEXIST 失败**——这是文件系统保证、不依赖时序。因此任一时刻至多一个进程的 link 成功，即**至多一个持有者**。
-3. 步骤4 的 rename/claim **不产生持有者**，只负责把判定过的陈旧 inode 礼貌移走并留证：
-   - 4b/4c 双重 ino 校验保证"我移走的仍是我判定的那个 inode"，一旦中途被换人立即 code=10 退出；
-   - 即使 rename 环节出现意外，4 末的 ino 校验能检测并回滚，且最终还要过步骤5 的 link 仲裁——第三者若已在腾空窗口抢到，本进程 link 拿 EEXIST 老实退出。
-4. v1 的迟到 B 反例在 v2 下：A 已发布新活锁（新 inode），B 在 4b 或 4c 发现 `claim/lockPath` 的 ino ≠ 自己记录的 currentIno，立即 code=10，A 的锁完好，无双持。
-
-### 3.4 墓碑 / 认领钉命名与入口清理（防永久累积）
-
-- 三类辅助名固定前缀，均以 `path.basename(lockPath)` 开头、同目录同卷：`.tmp-`、`.claim-`、`.dead-`，后接各自随机 token，绝不使用通配递归删除。
-- 残留场景：进程在 unlink 辅助文件前崩溃/被强杀，辅助文件会留在同目录，多次崩溃会累积。
-- 入口 best-effort 清理：每次 `acquire` 步骤0，用 `fs.readdirSync(锁目录)` 列条目，对 `startsWith(basename(lockPath) + '.dead-')`、`'.claim-'`、`'.tmp-'` 的条目逐个 unlink：
-  - 只清本 lockPath basename 前缀的辅助文件，不碰其他锁（capture.lock 的辅助文件不会被 deploy.lock 的清理误删）、不递归、是符号链接直接跳过。
-  - 每个文件独立 try/catch，**删除失败只 `console.error` 告警、不阻断 acquire、不影响正确性**——新锁始终由 link 在 `lockPath` 上仲裁，辅助文件不挡抢锁。
-  - 纯卫生措施，不参与互斥判定；即便全清失败，正确性仍由 link EEXIST + ino 校验保证。
-
-### 3.5 为什么 rename 不能当仲裁、wx 不是主力
-
-- `renameSync(myTmp, lockPath)` 在 POSIX 下会**静默覆盖**已存在目标，没有 EEXIST 失败点，无法充当"唯一仲裁"，故 v2 禁止用它发布/创建锁；它只在步骤4 把一个已被 ino 认证的陈旧锁腾空到带唯一 token 的墓碑名（目标名不存在、不覆盖任何东西）。
-- `openSync('wx')` 虽也有 EEXIST，但它把"独占创建"和"持有的 fd"绑死，且接管时无法像硬链接那样"先钉住旧 inode 再认证"；v2 用 link 统一首次创建与接管发布两条路径，语义一致、可注入测试。
+1. **前提**：release 只由持锁进程在 try/finally 中调用。第 2.3 矩阵保证活进程的锁不会被任何自动路径动过；ino+token 认证是为了兜住"人工 `--force` 已换人"这类异常恢复路径。
+2. **双重认证（不符只告警、绝不删）**：
+   - `st = statSync(lockDir)`：目录不存在，或 `st.ino !== handle.ino` → 锁已被换人 → 只 `console.error` 告警返回。
+   - ino 匹配再读 `meta.json` 比 `token === handle.token`：不符同样只告警、不删。
+3. **删除顺序（空目录约束）**，各步独立 try/catch：
+   - `try { unlinkSync(lockDir/meta.json) } catch(e){ 告警 }`（若有 `meta.json.tmp` 残留也 best-effort unlink）。
+   - `try { rmdirSync(lockDir) } catch(e){ 告警 }`——目录非空 ENOTEMPTY 时不会误删含未知文件的目录，保留交人工。
+   - v4 不长持 fd（meta 写完即关），无"未关句柄就删"的 EBUSY 主路径。
+4. 强杀路径（finally 不执行）不靠程序自愈：死锁留给下一个 acquire 的 ESRCH 报错 + 人工 `lock release`（第 4 节），这是 v4 刻意的设计。
 
 ---
 
-## 4. 释放健壮性（v2：ino 指纹 + token 纵深防御）
+## 4. 人工恢复：bridge lock 子命令
 
-handle 持有 `{lockPath, token, ino}`，其中 `ino` 是 acquire 成功时 `statSync(lockPath).ino`、`token` 是自己的随机令牌。
+自动接管取消后，死锁/坏锁/旧锁统一由人显式处理。新增一个顶层 `lock` 命令，两个子命令，实例定位沿用现有 `idFor(serial)` 约定（与 capture/deploy 一致，支持 emulator 与 127.0.0.1 双 serial 形态派生同一 `ld-<N>`）。
 
-1. **先 close 后 unlink，且 unlink 前做 ino + token 双重认证**：
-   - `try { fs.closeSync(fd); } catch(e){ 告警吞掉 }`（若按 1.1 写完即关 fd，fd 已关闭，报错忽略）。
-   - `let st; try { st = fs.statSync(lockPath); } catch(e){ st = null; }`
-   - 若 `st === null`（锁已不存在）或 `st.ino !== handle.ino`（**锁路径已被换人/调包**）→ **绝不 unlink**，只 `console.error` 告警并返回，避免删掉别人的锁。
-   - ino 匹配后再读锁内容比 `token === handle.token`（纵深防御，防同 inode 内容被异常改写的极端情形）；token 不符同样只告警、不 unlink。
-   - 两关都过才 `try { fs.unlinkSync(lockPath); } catch(e){ 告警 }`。
-2. **close 与 unlink 独立 try/catch**：一个失败不阻断另一个；fd 泄漏与文件残留分别暴露，不互相掩盖。
-3. **为什么 stat→unlink 窗口在协议语义上不存在（关键论证）**：
-   - 第 2.3 节矩阵保证"**能证明持有者进程活着，就永不接管**"。一个正在执行 release 的进程本身是活的，任何并发接管方对它的 pid 做 `kill(pid,0)` 只会得到"存活/EPERM"，从而一律 code=10、不可能接管它的锁。
-   - 因此活进程 release 期间，`lockPath` 指向的 inode 不可能被合法替换，它 unlink 的必然是自己持有的那把锁；ino/token 校验只是把这条语义不变量再在代码层面兜底，并不依赖"stat 与 unlink 之间绝对无中断"这种假设。
-   - 真正可能出现 ino 不符的，是**本进程已死过、锁被合法接管给别人**之后又有残留句柄来 release（异常恢复路径）——此时双重认证正好拦住误删。
-4. 正常路径仍用 try/finally 调 release；强杀路径（finally 不执行）由下一次 acquire 的陈旧判定 + 步骤4 认领兜底，finally 不再是唯一防线。
+### 4.1 参数形态与人工前置条件（推荐）
+
+- **人工前置条件（操作约束，非程序并发控制）**：单人单机前提下，用户执行 `lock release` 前需自行确认**当前没有其他 bridge 命令正在运行，且清锁期间不启动新命令**。这是写进文档/帮助文本的操作纪律；程序不为此再叠加"锁中锁"或额外互斥原语（见 0.3）。
+- 只读核查：
+  `node tools/bridge.js lock status --serial <serial> [--lock <capture|deploy>]`
+  不带 `--lock` 时同时报告两把锁；纯读，零修改，退出码 0。
+- 人工清除：
+  `node tools/bridge.js lock release --serial <serial> --lock <capture|deploy> [--force]`
+  - `--lock capture` 定位 `capture.lockd`；`--lock deploy` 定位 `deploy.lockd`，参数白名单校验，非法值按用法错误 code=2。
+  - 不加 `--force` = 安全模式（默认）；加 `--force` = 人工明确授权强清。
+
+### 4.2 `lock status`（只读）
+
+输出每把锁：类型（v4 目录锁 `.lockd` / 旧 wx 文件锁 `.lock` / 无锁）、是否存在、meta 的 pid/action/startedAt、锁龄、对 pid 的活性探测结果（存活/ESRCH/EPERM/未知）、是否超 120s。不创建、不删除任何东西。
+
+### 4.3 `lock release` 安全模式（默认，仅 ESRCH 才清）
+
+清理动作统一遵循**幂等安全**口径：`unlink(meta)` 遇 ENOENT、`rmdir(lockDir)` 遇 ENOENT，都视为"目标已不存在 = 清理成功"，返回 **0** 而非报错；只有 `rmdir` 遇 **ENOTEMPTY**（目录里有未知文件）才保留并告警交人工，绝不递归删。
+
+1. 读 `meta.json` 并 `isAlive(pid)`：
+   - **ESRCH（确证死亡）→ 执行清理**：`unlink(meta.json)`（ENOENT 幂等）→ `rmdir(lockDir)`（ENOENT 幂等成功；ENOTEMPTY 停止告警）。
+   - 存活 / EPERM → **拒绝清理**，提示"持有者似乎仍在运行；若确认进程已僵死/不存在，请加 `--force`"。
+   - 活性未知（探测抛其他错）→ **拒绝**，要求 `--force`。
+2. **meta 损坏/缺失**：无法建立可信 pid，默认不做 unlink 判定，直接尝试 `rmdir(lockDir)`：
+   - 目录为空（含 ENOENT）→ 清理完成，返回 0（空锁无任何持有者信息，清除安全）。
+   - ENOTEMPTY（含坏 meta 或未知文件）→ 不动，告警要求人工核查或 `--force`。
+3. 旧版 `.lock` **文件**锁：安全模式无法按目录流程处理，拒绝并提示用 `--force`（第 6 节）。
+
+### 4.4 `--force`（人工授权 + 审计）
+
+- 语义：人已亲自确认没有任何进程在用该锁（满足 4.1 前置条件），授权工具移除它。
+- 执行前先向 stderr 打印**审计行**：时间戳、serial/实例 id、锁名、被清锁的 meta 摘要（或"旧文件锁/空目录/坏 meta"）、活性探测结果、`--force` 标记。
+- 执行：目录锁只 unlink 协议认知的 `meta.json`（及 `meta.json.tmp`），再 rmdir；同样按 4.3 幂等口径，ENOENT 视为成功返回 0；**未知文件不删**，ENOTEMPTY 仍停止告警。旧文件锁则直接 unlink 该文件。
+- 退出码：参数/用法错误沿用 2；遇非空目录等无法安全处理的情形用 10；成功（含幂等的"本就不存在"）0，不新造退出码。
+
+### 4.5 单人单机下的定位（不做锁中锁）
+
+- 本工具单人单机使用（0.3），`lock release` 是人在控制台串行敲下的运维动作，**不在 acquire 等任何自动命令路径上**，因此不为它再设计互斥/串行机制，不引入"锁中锁"或额外原语。
+- 它只做**幂等安全清理**：unlink/rmdir 的 ENOENT 一律当成功，ENOTEMPTY 一律保留告警；人手滑连跑两次也收敛到同一个确定终态（锁不存在，返回 0），不会产生两个持有者。
+- 真正的纪律写在 4.1 前置条件：清锁前确认没有别的 bridge 命令在跑、清锁期间不启动新命令。这是单人场景合理的操作约束，由人保证，而不是程序要解决的并发问题。
+- 清除后第一个正常 acquire 靠 mkdir EEXIST 重新建立唯一持有者，语义不变。
 
 ---
 
 ## 5. 统一抽象：tools/bridge-local-lock.js
 
-抽一个共用模块，capture.lock 与 deploy.lock 都改调它，禁止两份逻辑拷贝：
+capture 与 deploy 两把锁改调同一模块，禁止两份逻辑拷贝：
 
 ```js
 // 接口草图（仅设计，非实现）
 const lock = require('./bridge-local-lock');
-const handle = lock.acquire(lockPath, { action: 'capture:start', ttlMs: 120000 });
+const handle = lock.acquire(lockDir, { action: 'capture:start', ttlMs: 120000 });
 try { /* 原命令逻辑 */ } finally { lock.release(handle); }
 ```
 
-- `acquire(lockPath, opts)`：封装第 1~3 节（link 能力前置探测、入口辅助文件清理 3.4、写 myTmp、link EEXIST 仲裁、陈旧判定、步骤4 ino 指纹认领、步骤5 link 发布、失败 code=10），成功返回 `handle={lockPath, token, ino}`。
-- `release(handle)`：封装第 4 节（先 close、stat 比 ino、读内容比 token、通过才 unlink，独立 try/catch）。
-- 可注入性（为测试，见第 6 节）：opts 允许注入 `now`（时钟）、`isAlive`（pid 活性函数）、`randomToken`，文件系统原语（link/stat/rename/unlink）也建议经可注入的 fs 适配层传入，便于构造 EEXIST/ENOENT/ino 变化等交错；默认接 `Date.now` / `process.kill` / crypto / 真实 `fs`。
-- 改造点：
-  - `bridge-capture-control.js:27-29、77` 替换为 acquire/release，锁名仍 `capture.lock`，action 传 `'capture:' + action`（start/stop/retry）。
-  - `bridge.js:123-131` 同样替换，锁名仍 `deploy.lock`；该分支同时服务 `deploy` 与 `rollback` 两个 command（bridge.js:99），action 按当前 command 传 `'deploy'` 或 `'rollback'`，两者共用同一把锁、保持互斥。
-  - 锁文件位置、文件名、退出码 10 全部保持不变，调用方行为兼容。
+- `acquire(lockDir, opts)`：封装第 2 节（mkdir 仲裁、EEXIST 只读判活、目录内原子写 meta、失败回滚 rmdir、所有拒绝 code=10 且不删既有锁），成功返回 `handle={lockDir, token, ino}`。
+- `release(handle)`：封装第 3 节（ino/token 双认证、unlink meta + rmdir、独立 try/catch）。
+- 人工恢复由 bridge CLI 的 `lock` 子命令实现（第 4 节），复用同一模块的只读探测与清理函数，但**不从 acquire 内部自动调用**。
+- 可注入性（为测试，见第 7 节）：opts 注入 `now`、`isAlive`（默认包装 `process.kill(pid,0)`：ESRCH=死；正常/EPERM=活；其他=未知）、`randomToken`（默认 crypto 16 字节 hex）、`fsImpl`（默认真实 `fs`，测试注入控制 mkdir/rmdir/stat/unlink/rename 的 EEXIST/ENOENT/ENOTEMPTY 与 ino）。
+- 改造点（锁路径随 v4 由文件改目录，退出码 10 与调用方 try/finally 语义不变）：
+  - `bridge-capture-control.js:27-29、77` 替换为：
+    `acquire(path.join(base,'_bridge',instanceId,'capture.lockd'),{action:'capture:'+action})` + finally `release`。
+  - `bridge.js:123-131` 替换为：
+    `acquire(path.join(BASE,'_bridge',id,'deploy.lockd'),{action:command})`（command 即 `deploy`/`rollback`）+ finally `release`。
+  - bridge.js 命令分发新增 `lock` 顶层分支（status/release），参数解析对齐现有风格。
 
 ---
 
-## 6. 测试设计（tests/bridge-local-lock-test.js，不依赖真机）
+## 6. 旧 wx 文件锁的一次性迁移（不自动删别人的文件）
 
-对齐 `tests/bridge-*-test.js` 惯例，用临时目录做锁路径，时钟与 pid 活性全部 mock 注入：
-
-| 用例 | 构造 | 期望 |
-|---|---|---|
-| 正常获取/释放 | 无锁 acquire→release | 成功；myTmp 被清、释放后 lockPath 消失，可再次 acquire |
-| 首次 link EEXIST 仲裁 | lockPath 已存在且新鲜 | 步骤2 link 拿 EEXIST→进判定→活锁 code=10，不产生第二把锁 |
-| 新鲜锁拒绝 | 锁存在、pid 活、锁龄短 | fail(10)，不接管 |
-| 存活但超 TTL 仍拒绝（防回退） | isAlive 正常返回存活、锁龄 >TTL | **fail(10)，绝不接管**（锁住"能证明活着就不抢"，EPERM 同测一遍） |
-| 不可确认+超 TTL 才接管 | isAlive 抛未知错、锁龄 >TTL | 走完步骤4 认领 + 步骤5 link，接管成功，元数据/ino 换成自己的 |
-| pid 已死接管 | 注入 isAlive 抛 ESRCH、锁龄很短 | 立即接管，不等 TTL |
-| pid 存活不接管 | isAlive 返回存活、未超时 | fail(10) |
-| EPERM 视为存活 | 注入 isAlive 抛 EPERM、未超时 | fail(10) |
-| 活性不可用且未超时 | 注入 isAlive 抛未知错、锁龄短 | fail(10)（保守） |
-| 初始化半写/空锁不被误接管 | lockPath 为空串或截断半截 JSON、mtime 很新 | fail(10)（坏锁 mtime 判龄，未超 TTL 不接管）；再把 mtime 调到超 TTL，验证可接管自愈 |
-| **竞态①迟到 B 凭旧 ino 认领被拦** | A 已完整接管并 link 发布新活锁（新 ino）；B 持旧 currentIno 走步骤4 | B 在 4b/4c ino 校验处 code=10，unlink 自己的 claim，**A 的锁完好、最终单一持有者** |
-| **竞态②腾空窗口第三者先 link** | B 步骤4 rename 腾空后，第三者 C 先 link(lockPath) 成功；B 再走步骤5 | B 的 link 拿 EEXIST→清理自己的 tmp/claim/dead 后 code=10；C 持锁，最终仅一个持有者 |
-| **竞态③release 时锁已换人** | A 持锁后 lockPath 被换成另一 ino（模拟接管），A 再 release | stat ino ≠ handle.ino → **不 unlink、只告警**，现持有者的锁保留 |
-| **竞态④claim 硬链接钉住旧 inode 不丢证** | 步骤4a link 出 claimPath 后 rename 腾空 lockPath→deadPath | stat(claimPath).ino 与 stat(deadPath).ino 均 === currentIno，旧 inode 经 claim/dead 仍可读 |
-| **不变量⑤link EEXIST 唯一裁判** | 多进程交错注入（任意 link/rename/stat 序列） | 断言：能产生新持有者的只有成功的 link(lockPath)，且 lockPath 存在时 link 必 EEXIST；任意终态 lockPath 数=1、持有者=1，无双持 |
-| 步骤4 回滚 | 注入 rename 后 deadPath.ino ≠ currentIno 的异常 | 尝试 rename 回滚到 lockPath 并 code=10，不留下腾空状态 |
-| 入口清理辅助文件且失败不阻断 | 预置 `deploy.lock.dead-/ .claim-/ .tmp-<token>` 与其他锁的辅助文件；mock 一次 unlink 抛错 | acquire 步骤0 只清本 basename 前缀三类辅助文件、不碰他人锁；清理抛错仍正常完成抢锁，仅告警 |
-| 释放只删自己的锁（token 纵深） | A 接管后，旧持有者 B 用旧 handle 调 release（ino 不符或 token 不符） | B 不删锁、只告警，A 的锁保留 |
-| 强杀模拟（不调 release） | acquire 后丢弃 handle 模拟进程死亡，新进程再 acquire | 凭 ESRCH 或 TTL 走认领接管，无需人工删文件 |
-| 坏锁文件 | 锁内容非 JSON | 用 mtime 判锁龄，未超 TTL 拒绝、超了才接管 |
-| 不支持硬链接的卷 | 注入 link 能力探测失败 | 模块显式报错退出，**不静默降级** wx/rename |
-| close/unlink 独立容错 | mock unlink 抛错 | close 仍执行、错误告警不崩溃 |
-| rollback 共用 deploy.lock | 持 deploy.lock 时再以 action='rollback' acquire 同一 lockPath | fail(10)，证明 deploy/rollback 互斥、共用一把锁 |
-
-mock 方式：`acquire` 的 `now`/`isAlive`/`randomToken` 由 opts 注入，文件原语经可注入 fs 适配层模拟（控制 link 成功/EEXIST/ENOENT、stat 返回的 ino 随接管变化、rename 行为），测试里用假时钟推进锁龄、用函数表模拟 pid 活性，全程不碰真实进程表、不碰设备、不依赖真机时序即可复现各种交错。
+- acquire 在 mkdir `*.lockd` 遇到 EEXIST 且 stat 发现该路径是一个**文件**（旧 `capture.lock` / `deploy.lock`，wx 时代产物）时：**不自动删除、不尝试接管**，code=10 报错："检测到旧版文件锁 `<绝对路径>`，请确认无进程占用后执行 `node tools/bridge.js lock release --serial <id> --lock <capture|deploy> --force` 移除一次"。
+- 该文件锁只能由人工 `lock release --force` 移除（4.4），移除前打印路径/大小/mtime 供核对。
+- 一次性：旧文件被人工移除后，后续只存在 `.lockd` 目录锁，迁移结束。
+- 锁仍位于 `_bridge/<id>/`；`instance.txt`、serial 双形态派生同一 `ld-<N>` 等上层约定不变。
 
 ---
 
-## 7. 边界与不做项
+## 7. 测试设计（tests/bridge-local-lock-test.js，不依赖真机）
 
-- **本次只治 PC 本地锁**（`_bridge/<id>/*.lock`，基于硬链接 link + inode 指纹的本地文件锁；取代现网 `wx` 独占写法）。
-- **硬链接为 v2 硬性前置**：锁目录所在卷必须支持 `linkSync`/inode（NTFS、ext4 等支持；FAT/exFAT 不支持）。模块初始化做能力探测，不支持即显式报错退出、**不静默降级**到 wx/rename（降级无法保证无竞态不变量）。锁目录固定在本地磁盘项目 `_bridge/<id>/`，正常环境满足。
-- **设备侧 `capture-task.publish-lock`（control.js:52-58，shell `mkdir` 锁）不动**：它在设备文件系统上，生命周期是单次 shell 命令（命令结束即 rmdir），不存在"PC 进程强杀导致永久残留"的问题；两者层级不同（一个防 PC 并发、一个防设备侧令牌发布竞争），文档明确区分，避免误改。
-- 不新造退出码：锁竞争/无法接管统一沿用 **10**；成功接管是正常路径（退出 0）但要在 stderr 打印"已接管陈旧锁（原因=pid死亡/TTL超时）"供审计。
-- 不引入任何第三方锁库，纯 Node 内置 fs/crypto 实现，保持工作台/工具零外部依赖约束。
-- 不改 adb 协议、令牌格式、回执机制；锁对上层命令语义透明。
-- TTL、锁路径、锁名、token 字段不进 RECIPE-PACKAGE-CONTRACT（与设备包格式无关），仅本工具内部约定。
+对齐 `tests/bridge-*-test.js` 惯例，真实临时目录 + 注入 `now/isAlive/randomToken/fsImpl`。**删除 v1/v2/v3 全部自动接管与双持竞态用例**（v4 自动路径根本不删锁，这类场景结构性不存在），改为以下用例：
+
+| # | 用例 | 构造 | 期望 |
+|---|---|---|---|
+| 1 | 正常获取/释放 | 无锁 mkdir→写 meta→release | 成功；release 后 `.lockd` 消失，可再次 acquire |
+| 2 | mkdir EEXIST 不产生第二持有者 | lockDir 已存在、pid 活 | mkdir EEXIST→code=10；断言目录数仍为 1、无新锁 |
+| 3 | 活锁 / EPERM 拒绝 | isAlive 存活或抛 EPERM，任意锁龄（含 >120s） | code=10，不删任何东西，报错含锁绝对路径 |
+| 4 | **ESRCH 死锁也只拒绝并给恢复指引（关键）** | isAlive 抛 ESRCH | code=10；报错含 `lock release` 命令；**断言 lockDir 与 meta 原样存在、acquire 全程无 unlink/rmdir/rename 调用**（可用 fsImpl  spy 锁定） |
+| 5 | 活性未知 / 坏 meta 拒绝 | isAlive 抛未知错；或 meta.json 非 JSON/缺字段 | code=10 + 恢复指引，不删锁 |
+| 6 | 持锁者正常 release 后可再 acquire | 完整 acquire→release→acquire | 第二次 mkdir 成功，meta/token 更新 |
+| 7 | release ino/token 不符不删别人锁 | 持锁后 lockDir 被换成另一 ino（模拟人工 force 换人），或 token 被改 | 只告警、不 unlink/rmdir，现持有者目录保留 |
+| 8 | lock release 安全模式：ESRCH 才清 | 死锁（ESRCH）跑 release 无 --force | unlink meta + rmdir 成功，锁消失，退出 0 |
+| 9 | 安全模式拒绝活锁 | 存活/EPERM/未知 跑 release 无 --force | 拒绝、锁保留，提示加 --force |
+| 10 | --force 强清并留审计 | 活锁/旧文件锁加 --force | 清理成功；stderr 含时间戳、实例 id、锁名、meta 摘要、force 标记 |
+| 11 | 空目录可清 / 非空 ENOTEMPTY 保留 | 空 `.lockd` 直接 rmdir；另一个放未知文件制造 ENOTEMPTY | 空锁清除成功；非空锁原样保留、告警，未知文件不被删 |
+| 12 | 旧文件锁检测与迁移 | 预置同名 `.lock` 文件 | acquire code=10 给迁移指引、不自动删；`lock release --force` 后文件移除，之后可正常 mkdir `.lockd` |
+| 13 | 写 meta 失败回滚不留空锁 | 注入写 tmp/rename 失败 | 兜底 unlink tmp + rmdir，整体 code=10；磁盘上无空 `.lockd` 残留 |
+| 14 | lock status 只读 | 各种锁状态下跑 status | 输出类型/pid/活性/锁龄/是否超 TTL，断言零文件改动 |
+| 15 | rollback 共用 deploy 锁 | 持 deploy.lockd 时再以 action='rollback' acquire 同目录 | mkdir EEXIST→code=10，证明 deploy/rollback 互斥共用一把锁 |
+| 16 | 人工 release 幂等 | 对同一锁连跑两次 release（ESRCH） | 第一次清除返回 0；第二次 unlink/rmdir 遇 ENOENT 视为"已不存在=成功"，仍返回 0，终态确定 |
+
+mock 方式：`now/isAlive/randomToken` 由 opts 注入；`fsImpl` 注入控制 mkdir/rmdir/stat/unlink/rename 的成功与 EEXIST/ENOENT/ENOTEMPTY、stat 的 ino；用假时钟推进锁龄、函数表模拟 pid 活性；用 spy 断言 acquire 路径上除 mkdir 外不存在任何删除/改名调用。全程不碰真实进程表、不碰设备、不依赖真机时序。
+
+---
+
+## 8. 边界与不做项
+
+- **本次只治 PC 本地锁**（`_bridge/<id>/*.lockd`，mkdir 目录锁；取代现网 `wx` 文件锁及废弃的 v1 rename/v2 硬链接/v3 自动接管方案）。
+- **自动路径零删除**：acquire 永不 unlink/rmdir/rename 既有锁；锁的移除只有持锁者 release 与人工 `lock release` 两个来源。
+- **单人单机前提，禁止过度设计**：本工具无多用户高并发（见 0.3）。不得为人工 `lock release` 叠加"锁中锁"或额外互斥原语；人工清锁的并发约束由 4.1 操作前置条件（确认无其他 bridge 在跑、清锁期间不启动新命令）保证，命令内部只做幂等安全清理。
+- **自动接管永不回归**：v1（rename CAS）、v2（硬链接 claim）、v3（mkdir + ESRCH 自动删锁）均因通用文件 API 缺"按 inode 条件删除"原子原语而被证伪；v4 已把所有自动抢占路径删除，后续评审不得以任何形式加回。
+- **不挑文件系统、无硬链接前置**：mkdir/rmdir 在 NTFS、FAT/exFAT、ext4 语义一致；纯 Node 内置 fs/crypto，零第三方依赖。
+- **设备侧 `capture-task.publish-lock`（control.js:52-58，shell `mkdir` 锁）不动**：它在设备文件系统上，生命周期是单次 shell 命令（命令结束即 rmdir），不存在"PC 进程强杀永久残留"问题。v4 与之**同原语（mkdir EEXIST 仲裁 + rmdir 空目录）、同思路**，层级不同（一个防 PC 并发、一个防设备侧令牌发布竞争），点明一致性，避免误改。
+- **TTL 仅提示、不触发任何自动动作**；死锁/坏锁/旧锁一律人工 `lock release`，`--force` 留 stderr 审计行。
+- 不新造退出码：锁竞争/无法安全处理统一沿用 **10**，参数用法错误沿用 2，成功 0。
+- 不改 adb 协议、令牌格式、回执机制；锁对上层命令语义透明，调用方仍是 try/finally。
+- TTL、锁目录名、token 字段不进 RECIPE-PACKAGE-CONTRACT（与设备包格式无关），仅本工具内部约定。
