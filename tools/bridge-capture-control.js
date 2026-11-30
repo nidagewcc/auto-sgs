@@ -24,9 +24,9 @@ function create(adb, serial, instanceId, base, inventory) {
   function run(action, scene) {
     if (!['start', 'stop', 'retry'].includes(action)) fail(2, '不支持的采集命令');
     if (action !== 'stop') protocol.sceneId(scene);
-    const lockDir = path.join(base, '_bridge', instanceId); fs.mkdirSync(lockDir, { recursive: true });
-    const lock = path.join(lockDir, 'capture.lock'); let fd;
-    try { fd = fs.openSync(lock, 'wx'); } catch (_) { fail(10, '采集命令正在执行'); }
+    const localLock = require('./bridge-local-lock');
+    const lockDir = localLock.ensureInstance(base, instanceId);
+    const handle = localLock.acquire(path.join(lockDir, 'capture.lockd'), { action: 'capture:' + action });
     try {
       safeRoot();
       const heartbeat = shell("if [ -f '" + HEARTBEAT + "' ]; then cat '" + HEARTBEAT + "'; fi").trim();
@@ -74,7 +74,7 @@ function create(adb, serial, instanceId, base, inventory) {
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
       }
       fail(4, '等待采集引擎回执超时；最近心跳=' + shell("if [ -f '" + HEARTBEAT + "' ]; then cat '" + HEARTBEAT + "'; fi").trim());
-    } finally { fs.closeSync(fd); fs.unlinkSync(lock); }
+    } finally { localLock.release(handle); }
   }
   return { run };
 }

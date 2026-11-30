@@ -96,6 +96,24 @@ try {
       const control = require('./bridge-capture-control').create(adb, options['--serial'], id, BASE, capture);
       console.log(JSON.stringify(control.run(action, options['--scene'])));
     } else { const e = new Error('采集命令支持 start、stop、retry、list 或 pull --scene <id> --session <id>'); e.code = 2; throw e; }
+  } else if (command === 'lock') {
+    const action = args.shift(), options = {};
+    while (args.length) {
+      const key = args.shift();
+      if (key === '--force' && !options[key]) { options[key] = true; continue; }
+      if (!['--serial', '--lock'].includes(key) || !args.length || options[key] || args[0].startsWith('--')) { const e = new Error('lock 参数错误'); e.code = 2; throw e; }
+      options[key] = args.shift();
+    }
+    let id; try { id = idFor(options['--serial']); } catch (e) { e.code = 2; throw e; }
+    if (!['status', 'release'].includes(action) || (options['--lock'] && !['capture', 'deploy'].includes(options['--lock'])) || (action === 'release' && !options['--lock']) || (action === 'status' && options['--force'])) { const e = new Error('lock status|release --serial <serial> [--lock capture|deploy] [--force]'); e.code = 2; throw e; }
+    const localLock = require('./bridge-local-lock');
+    const names = options['--lock'] ? [options['--lock']] : ['capture', 'deploy'];
+    if (action === 'release') console.error('清锁前必须停止所有 bridge 命令，清锁期间不得启动新命令');
+    for (const name of names) {
+      const lockDir = path.join(BASE, '_bridge', id, name + '.lockd');
+      if (action === 'status') console.log(JSON.stringify({ name, ...localLock.status(lockDir) }));
+      else { localLock.manualRelease(lockDir, { force: !!options['--force'], serial: options['--serial'], instanceId: id }); console.log('锁已清除或不存在: ' + lockDir); }
+    }
   } else if (command === 'deploy' || command === 'rollback') {
     const options = {};
     while (args.length) {
@@ -120,14 +138,13 @@ try {
       const f = frame(serial);
       if (f.width !== 960 || f.height !== 540) throw new Error('设备画面不是 960x540');
     } catch (e) { e.code = 4; throw e; }
-    const locks = path.join(BASE, '_bridge', id); fs.mkdirSync(locks, { recursive: true });
-    const lockPath = path.join(locks, 'deploy.lock'); let fd;
-    try { fd = fs.openSync(lockPath, 'wx'); }
-    catch (e) { e.code = 10; throw e; }
+    const localLock = require('./bridge-local-lock');
+    const locks = localLock.ensureInstance(BASE, id);
+    const handle = localLock.acquire(path.join(locks, 'deploy.lockd'), { action: command });
     try {
       const device = require('./bridge-device').create(adb, serial, id);
       if (command === 'deploy') device.deploy(path.resolve(options['--package']), validated);
       else device.rollback();
-    } finally { fs.closeSync(fd); fs.unlinkSync(lockPath); }
+    } finally { localLock.release(handle); }
   } else { const e = new Error('未知命令'); e.code = 2; throw e; }
 } catch (error) { console.error('bridge: ' + error.message); process.exitCode = typeof error.code === 'number' ? error.code : 1; }
