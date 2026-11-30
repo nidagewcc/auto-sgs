@@ -239,7 +239,7 @@ try { /* 原命令逻辑 */ } finally { lock.release(handle); }
 
 ## 6. 旧 wx 文件锁的一次性迁移（不自动删别人的文件）
 
-- acquire 在 mkdir `*.lockd` 遇到 EEXIST 且 stat 发现该路径是一个**文件**（旧 `capture.lock` / `deploy.lock`，wx 时代产物）时：**不自动删除、不尝试接管**，code=10 报错："检测到旧版文件锁 `<绝对路径>`，请确认无进程占用后执行 `node tools/bridge.js lock release --serial <id> --lock <capture|deploy> --force` 移除一次"。
+- acquire 在 mkdir `*.lockd` 遇到 EEXIST 且 stat 发现该路径是一个**文件**（旧 `capture.lock` / `deploy.lock`，wx 时代产物）时：**不自动删除、不尝试接管**，code=10 报错："检测到旧版文件锁 `<绝对路径>`，请确认无进程占用后执行 `node tools/bridge.js lock release --serial <serial> --lock <capture|deploy> --force` 移除一次"。
 - 该文件锁只能由人工 `lock release --force` 移除（4.4），移除前打印路径/大小/mtime 供核对。
 - 一次性：旧文件被人工移除后，后续只存在 `.lockd` 目录锁，迁移结束。
 - 锁仍位于 `_bridge/<id>/`；`instance.txt`、serial 双形态派生同一 `ld-<N>` 等上层约定不变。
