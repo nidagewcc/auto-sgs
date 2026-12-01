@@ -94,6 +94,9 @@ function validate(root, options) {
       if (!value || typeof value !== 'object') return;
       if (Object.prototype.hasOwnProperty.call(value, 'elementId') && !elementIds.has(value.elementId)) fail('元素引用缺失');
       if (Object.prototype.hasOwnProperty.call(value, 'conditionElementId') && !elementIds.has(value.conditionElementId)) fail('条件引用缺失');
+      for (const key of ['ref', 'textRef', 'regionRef', 'conditionRef']) {
+        if (Object.prototype.hasOwnProperty.call(value, key) && !elementIds.has(value[key])) fail('元素引用缺失: ' + key);
+      }
       for (const v of Object.values(value)) checkRefs(v);
     }
     checkRefs(s.steps); checkRefs(s.branches);

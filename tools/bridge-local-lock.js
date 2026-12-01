@@ -6,7 +6,7 @@ function failure(message, dir) { const e = new Error(message + ': ' + path.resol
 function probe(pid, fn) { try { (fn || ((n) => process.kill(n, 0)))(pid); return 'alive'; } catch (e) { return e.code === 'ESRCH' ? 'dead' : e.code === 'EPERM' ? 'alive' : 'unknown'; } }
 function exists(p, f) { try { return f.lstatSync(p); } catch (e) { if (e.code === 'ENOENT') return null; throw e; } }
 function meta(dir, f) { try { const p = path.join(dir, 'meta.json'); const s = f.lstatSync(p); if (!s.isFile() || s.isSymbolicLink()) return null; const m = JSON.parse(f.readFileSync(p, 'utf8')); return m && /^[a-f0-9]{32}$/.test(m.token) && Number.isSafeInteger(m.pid) && m.pid > 0 && typeof m.action === 'string' && Number.isFinite(m.startedAt) ? m : null; } catch (_) { return null; } }
-function paths(dir) { const d = path.resolve(dir); if (!['capture.lockd', 'deploy.lockd'].includes(path.basename(d))) throw failure('不支持的锁名称', d); return { dir: d, legacy: d.slice(0, -1) }; }
+function paths(dir) { const d = path.resolve(dir); if (!['capture.lockd', 'deploy.lockd', 'recipe.lockd'].includes(path.basename(d))) throw failure('不支持的锁名称', d); return { dir: d, legacy: d.slice(0, -1) }; }
 function checkParents(dir, f) { for (const p of [path.dirname(dir), path.dirname(path.dirname(dir))]) { const s = exists(p, f); if (s && (!s.isDirectory() || s.isSymbolicLink())) throw failure('锁父目录不安全', p); } }
 function acquire(lockDir, opts = {}) {
   const f = opts.fsImpl || fs, p = paths(lockDir), now = opts.now || Date.now;

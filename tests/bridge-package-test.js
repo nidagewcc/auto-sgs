@@ -15,9 +15,10 @@ const tampered=fixture('tampered'); fs.appendFileSync(path.join(tampered,'assets
 const jade=fixture('jade'); rewrite(jade,'manifest.json',m=>m.scenes[0].consumes.jadeOrPay=true); assert.throws(()=>validate(jade),/安全声明/);
 const bounds=fixture('bounds'); rewrite(bounds,'recipe.json',r=>r.scenes[0].elements[0].bindings['emu-ld-960x540'].x=960); rehashRecipe(bounds); assert.throws(()=>validate(bounds),/坐标越界/);
 const missing=fixture('missing'); rewrite(missing,'recipe.json',r=>r.scenes[0].elements[2].bindings['emu-ld-960x540'].template.asset='missing.bin'); rehashRecipe(missing); assert.throws(()=>validate(missing),/引用缺失/);
+const missingRef=fixture('missing-ref'); rewrite(missingRef,'recipe.json',r=>r.scenes[0].steps=[{type:'tap',target:{kind:'image',ref:'absent'}}]); rehashRecipe(missingRef); assert.throws(()=>validate(missingRef),/元素引用缺失/);
 const { spawnSync } = require('child_process');
 for (const dir of [traversal, jade, bounds]) {
   const run = spawnSync(process.execPath, [path.join(__dirname, '../tools/bridge.js'), 'deploy', '--serial', 'emulator-5554', '--package', dir], { encoding:'utf8' });
   assert.strictEqual(run.status, 3, run.stderr);
 }
-console.log('bridge package validation: 6 cases passed; traversal/jade/bounds CLI exit=3');
+console.log('bridge package validation: 7 cases passed; traversal/jade/bounds CLI exit=3');

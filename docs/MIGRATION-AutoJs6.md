@@ -43,7 +43,7 @@ AutoJs6 v6.8.0 起，OCR / OpenCV / 条码等能力改成**独立插件**，必�
 | 插件 | 包名 | 是否必需 | 说明 |
 |---|---|---|---|
 | ML Kit OCR (Chinese) | `io.github.supermonster003.autojs6.plugin.mlkitocr` 1.0.4 | **必需** | 不装则 `ocr()` 报「未找到可用插件变体」 |
-| OpenCV | `io.github.supermonster003.autojs6.plugin.opencv` 1.1.5 | 非必需 | `images.clip/findImage/findColor` 不启用也能用 |
+| OpenCV | `io.github.supermonster003.autojs6.plugin.opencv` 1.1.5 | 模拟器找图必需 | 雷电 x86 实测 `findImage` 必须启用与 ABI 匹配的插件；ARMv7 单架构包不能加载 |
 
 本机副本：`D:\develops\install\mlkit-ocr.apk`、`opencv.apk`、`autojs6-v6.8.0-arm64-v8a.apk`。
 

@@ -96,6 +96,24 @@ try {
       const control = require('./bridge-capture-control').create(adb, options['--serial'], id, BASE, capture);
       console.log(JSON.stringify(control.run(action, options['--scene'])));
     } else { const e = new Error('采集命令支持 start、stop、retry、list 或 pull --scene <id> --session <id>'); e.code = 2; throw e; }
+  } else if (command === 'recipe') {
+    const action = args.shift(), options = {};
+    while (args.length) {
+      const key = args.shift();
+      if (!['--serial', '--scene', '--run'].includes(key) || !args.length || options[key]) { const e = new Error('配方参数错误'); e.code = 2; throw e; }
+      options[key] = args.shift();
+    }
+    const serial = options['--serial']; let id;
+    try { id = idFor(serial); } catch (e) { e.code = 2; throw e; }
+    const control = require('./bridge-recipe').create(adb, serial, id, BASE);
+    let output;
+    if ((action === 'check' || action === 'run') && options['--scene'] && !options['--run']) output = control.run(action, options['--scene']);
+    else if (action === 'stop' && !options['--scene'] && !options['--run']) output = control.stop();
+    else if (action === 'status' && !options['--scene'] && !options['--run']) output = control.status();
+    else if (action === 'result' && options['--run'] && !options['--scene']) output = control.result(options['--run']);
+    else { const e = new Error('recipe 支持 check/run --scene <id>、stop、status、result --run <rid>'); e.code = 2; throw e; }
+    console.log(JSON.stringify(output));
+    if (output.result === 'error') process.exitCode = 4;
   } else if (command === 'lock') {
     const action = args.shift(), options = {};
     while (args.length) {
@@ -105,9 +123,9 @@ try {
       options[key] = args.shift();
     }
     let id; try { id = idFor(options['--serial']); } catch (e) { e.code = 2; throw e; }
-    if (!['status', 'release'].includes(action) || (options['--lock'] && !['capture', 'deploy'].includes(options['--lock'])) || (action === 'release' && !options['--lock']) || (action === 'status' && options['--force'])) { const e = new Error('lock status|release --serial <serial> [--lock capture|deploy] [--force]'); e.code = 2; throw e; }
+    if (!['status', 'release'].includes(action) || (options['--lock'] && !['capture', 'deploy', 'recipe'].includes(options['--lock'])) || (action === 'release' && !options['--lock']) || (action === 'status' && options['--force'])) { const e = new Error('lock status|release --serial <serial> [--lock capture|deploy|recipe] [--force]'); e.code = 2; throw e; }
     const localLock = require('./bridge-local-lock');
-    const names = options['--lock'] ? [options['--lock']] : ['capture', 'deploy'];
+    const names = options['--lock'] ? [options['--lock']] : ['capture', 'deploy', 'recipe'];
     if (action === 'release') console.error('清锁前必须停止所有 bridge 命令，清锁期间不得启动新命令');
     for (const name of names) {
       const lockDir = path.join(BASE, '_bridge', id, name + '.lockd');
