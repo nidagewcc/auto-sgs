@@ -11,6 +11,9 @@ _dl/
 .vscode/
 *.iml
 
+# 离线依赖的构建目录（生成的浏览器 bundle 会入库）
+node_modules/
+
 # Python 缓存
 __pycache__/
 *.pyc

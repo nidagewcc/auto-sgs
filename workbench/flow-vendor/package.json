@@ -1,0 +1,15 @@
+{
+  "name": "auto-sgs-workbench-flow-vendor",
+  "private": true,
+  "version": "1.0.0",
+  "description": "仅用于重新生成工作台随附的离线 X6 脚本；日常使用工作台无需 npm。",
+  "scripts": {
+    "build": "node build.js"
+  },
+  "dependencies": {
+    "@antv/x6": "2.18.1"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.12"
+  }
+}

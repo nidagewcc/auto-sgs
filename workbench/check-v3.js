@@ -26,14 +26,14 @@ console.log('PASS 排序权重、稳定排序、板块切换和场景迁移');
 assert.deepEqual(project().sections[0].scenes[0].frames.map(f=>f.order),[10,20]);
 let frameRow=els.frames.children[1];frameRow.children[1].children[1].children[0].onclick();els.frameName.value='改名截图';els.frameNote.value='备注';els.frameOrder.value='5';els.frameForm.onsubmit({preventDefault(){}});
 assert.equal(project().sections[0].scenes[0].frames[0].name,'改名截图');assert.equal(project().sections[0].scenes[0].frames[0].note,'备注');
-assert(els.elementList.children.length>=3,'全库应包含跨帧元素');els.frameRail.children[0].onclick();assert.equal(els.frameElementList.children.length,0,'当前帧无元素');els.frameRail.children[1].onclick();assert(els.frameElementList.children.length>=3,'当前帧元素应显示');els.frameElementList.children[0].children[0].onclick();assert(els.frameElementList.children[0].className.includes('active'),'选择清单项应高亮');els.elementSearch.value='oldpoint';els.elementSearch.oninput();assert.equal(els.frameElementList.children.length,1);els.elementSearch.value='';els.elementSearch.oninput();
+assert(els.elementList.children.length>=3,'全库应包含跨帧元素');els.frameRail.children[0].onclick();assert.equal(els.frameElementList.children.length,0,'当前帧无元素');els.frameRail.children[1].onclick();assert(els.frameElementList.children.length>=3,'当前帧元素应全部显示');els.frameElementList.children[0].children[0].children[0].onclick();assert(els.frameElementList.children[0].className.includes('active'),'选择清单项应高亮');
 let original=els.frames.children[1];original.children[1].children[1].children[2].onclick();assert(els.steps.children[0].children[0]._text.includes('引用缺失：oldpoint'));assert.equal(project().sections[0].scenes[0].steps.length,2);
 console.log('PASS 截图权重、弹窗编辑、删除后引用提示');
 // v6：画布侧条只显示当前帧、选择联动及持久化。
-const html=fs.readFileSync('workbench/index.html','utf8');assert(html.includes('<details><summary>高级：手动编辑步骤（通常不用管）</summary>'));assert(html.indexOf('id="description"')<html.indexOf('高级：手动编辑步骤'));
+const html=fs.readFileSync('workbench/index.html','utf8');assert(html.includes('<details><summary>高级：手动编辑步骤（通常不用管）</summary>'));assert(html.indexOf('id="description"')<html.indexOf('高级：手动编辑步骤'));assert(!html.includes('id="elementSearch"')&&!html.includes('id="elementType"'),'本帧清单不再提供搜索和类型筛选');
 els.sectionTabs.children[0].onclick();let targetScene=els.navigation.children.find(x=>x.children[0]._text.startsWith('旧场景'));targetScene.children[0].onclick();
 let frames=project().sections[0].scenes.find(x=>x.name==='旧场景').frames;assert(frames.length);assert.equal(els.frameElementList.children.length,0); // 当前剩余帧无识别物
-els.elementCollapse.onclick();assert.equal(JSON.parse(store['auto-sgs-workbench-v6-ui']).collapsed,true);els.elementSide.onclick();assert.equal(JSON.parse(store['auto-sgs-workbench-v6-ui']).side,'left');
+els.elementSide.onclick();assert.equal(JSON.parse(store['auto-sgs-workbench-v6-ui']).side,'left');
 const appSource=fs.readFileSync('workbench/app.js','utf8');assert(appSource.indexOf("## 机器配置")>appSource.indexOf("## 识别物清单"));assert(project().sections[0].scenes.find(x=>x.name==='旧场景').steps.length===2);
 console.log('PASS v6默认折叠、当前帧过滤、偏好及步骤保留');
 
