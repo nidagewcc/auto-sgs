@@ -23,7 +23,7 @@
     if (kind === 'waitImage') return Object.assign(step, { type: 'waitImage', ref: '', timeoutMs: 8000, threshold: 0.85 });
     if (kind === 'tapImage') return Object.assign(step, { type: 'tap', target: { kind: 'image', ref: '' } });
     if (kind === 'waitMs') return Object.assign(step, { type: 'waitMs', ms: 1000 });
-    throw Error('只能新增等待参考图、点击参考图或等待时间节点');
+    throw Error('只能新增等待画面出现、识别后点击或固定等待节点');
   }
   function fromSteps(steps, layout) {
     if (!Array.isArray(steps)) throw Error('步骤数据无效');

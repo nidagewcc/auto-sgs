@@ -5,15 +5,25 @@
 }(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  var KIND_NAMES = { start: '开始', end: '完成', waitImage: '等待参考图', tapImage: '点击参考图', waitMs: '等待时间', legacy: '旧版步骤（保留）' };
+  var KIND_NAMES = { start: '开始', end: '完成', waitImage: '等待画面出现', tapImage: '识别后点击', waitMs: '固定等待', legacy: '旧版步骤（保留）' };
   var KIND_ICONS = { start: '▶', end: '■', waitImage: '⌖', tapImage: '↖', waitMs: '◷', legacy: '◇' };
   var LEGACY_NAMES = { tap: '点击', waitText: '等待文字', swipe: '滑动', snapshot: '记录快照' };
   function dimensions(kind) { return kind === 'start' || kind === 'end' ? { width: 180, height: 64 } : { width: 320, height: 148 }; }
-  function edgeAttributes() { return { line: { stroke: '#68858f', strokeWidth: 1.8, targetMarker: { name: 'block', width: 9, height: 7 } } }; }
+  function edgeAttributes() { return { line: { stroke: '#68858f', strokeWidth: 1.8, cursor: 'pointer', targetMarker: { name: 'block', width: 9, height: 7 } } }; }
+  function edgeLabel() {
+    return {
+      position: 0.5,
+      attrs: {
+        label: { text: '＋', fontSize: 13, fill: '#9dc9bc', pointerEvents: 'none' },
+        body: { refX: -9, refY: -9, refWidth: 18, refHeight: 18, rx: 9, ry: 9, fill: '#17262d', stroke: '#42635b', strokeWidth: 1, cursor: 'pointer' }
+      }
+    };
+  }
   function create(options) {
     var model = options.model, X6 = options.X6;
     if (!model || !X6 || !X6.Graph) throw Error('节点画布组件未加载');
     var scene = options.scene, container = options.container, inspector = options.inspector;
+    var quickSelect = options.root.querySelector('#flowTemplateSelect'), quickPair = options.root.querySelector('#flowQuickPair');
     var initial = model.fromSteps(scene.steps || [], scene.flowLayout);
     var selectedId = null, mutating = false, currentIds = [], destroyed = false, boundControls = [], changeSerial = 0;
     var graph = new X6.Graph({
@@ -21,8 +31,10 @@
       autoResize: container,
       background: { color: '#0f171d' },
       grid: { visible: true, type: 'dot', size: 24, args: { color: '#263741', thickness: 1 } },
-      panning: { enabled: true, modifiers: ['space'], eventTypes: ['leftMouseDown', 'rightMouseDown'] },
+      panning: { enabled: true, eventTypes: ['leftMouseDown', 'rightMouseDown'] },
       mousewheel: { enabled: true, modifiers: null, minScale: 0.25, maxScale: 2, zoomAtMousePosition: true },
+      moveThreshold: 3,
+      clickThreshold: 2,
       connecting: {
         snap: { radius: 32 }, allowBlank: false, allowLoop: false, allowNode: false, allowPort: true, allowEdge: false, allowMulti: true,
         highlight: true, router: 'normal', connector: 'rounded',
@@ -48,6 +60,24 @@
       });
     }
     function templateByRef(ref) { return availableTemplates().find(function (element) { return element.ref === ref; }); }
+    function selectedTemplateRef() { var ref = quickSelect && quickSelect.value; return ref && templateByRef(ref) ? ref : ''; }
+    function populateTemplateSelect() {
+      if (!quickSelect) return;
+      quickSelect.textContent = '';
+      var empty = document.createElement('option');
+      empty.value = '';
+      empty.textContent = '选择截图中的参考图…';
+      quickSelect.appendChild(empty);
+      var templates = availableTemplates();
+      templates.forEach(function (element) {
+        var frame = frameFor(element), option = document.createElement('option');
+        option.value = element.ref;
+        option.textContent = (element.label || element.ref) + (frame ? ' · ' + frame.name : '');
+        quickSelect.appendChild(option);
+      });
+      quickSelect.disabled = templates.length === 0;
+      if (quickPair) quickPair.disabled = templates.length === 0;
+    }
     function frameFor(element) { return element && (scene.frames || []).find(function (frame) { return frame.id === element.frameId; }); }
     function bindingState(element) {
       var binding = element && element.bindings && element.bindings[options.profile || 'device-real-2772x1280'];
@@ -62,14 +92,16 @@
       var kind = view.kind, step = view.step, icon = KIND_ICONS[kind] || '◇';
       if (kind === 'start') return { kind: KIND_NAMES[kind], title: '进入场景', detail: '', frame: '', thumb: '', icon: icon };
       if (kind === 'end') return { kind: KIND_NAMES[kind], title: '流程结束', detail: '', frame: '', thumb: '', icon: icon };
-      if (kind === 'waitMs') return { kind: KIND_NAMES[kind], title: (Number(step.ms) / 1000) + ' 秒', detail: step.note || '固定等待，不识别画面', frame: '', thumb: '', icon: icon, status: '等待' };
-      if (kind === 'legacy') return { kind: KIND_NAMES[kind], title: LEGACY_NAMES[step.type] || step.type || '未知动作', detail: step.note || '请在高级手动编辑器中修改', frame: '', thumb: '', icon: icon, status: '旧版', legacy: true };
+      if (kind === 'waitMs') return { kind: KIND_NAMES[kind], title: (Number(step.ms) / 1000) + ' 秒', detail: step.note || '固定等待，不识别画面', frame: '', thumb: '', icon: icon };
+      if (kind === 'legacy') return { kind: KIND_NAMES[kind], title: LEGACY_NAMES[step.type] || step.type || '未知动作', detail: step.note || '请在高级手动编辑器中修改', frame: '', thumb: '', icon: icon, legacy: true };
       var ref = stepRef(step), element = templateByRef(ref), frame = frameFor(element), state = element && bindingState(element);
+      var frameName = frame ? frame.name : '';
+      if (frameName && state && state.label !== '已绑定') frameName += ' · ' + state.label;
       return {
         kind: KIND_NAMES[kind], title: element ? element.label || element.ref : '请选择参考图',
         detail: step.note || (element ? kind === 'waitImage' ? '找到后继续 · 最长 ' + (Number(step.timeoutMs) / 1000) + ' 秒' : '识别成功后点击模板中心' : '当前引用缺失或尚未选择'),
-        frame: frame ? frame.name : '', thumb: frame && frame.dataUrl || '', icon: icon,
-        status: state ? state.label : '未选择', statusClass: state ? state.className : 'missing', missing: !element
+        frame: frameName, thumb: frame && frame.dataUrl || '', icon: icon,
+        missing: !element
       };
     }
     function markup() {
@@ -77,7 +109,7 @@
         { tagName: 'rect', selector: 'body' }, { tagName: 'rect', selector: 'accent' },
         { tagName: 'rect', selector: 'thumbFrame' }, { tagName: 'image', selector: 'thumb' },
         { tagName: 'text', selector: 'icon' }, { tagName: 'text', selector: 'kind' },
-        { tagName: 'text', selector: 'status' }, { tagName: 'text', selector: 'title' },
+        { tagName: 'text', selector: 'title' },
         { tagName: 'text', selector: 'detail' }, { tagName: 'text', selector: 'frame' }
       ];
     }
@@ -102,10 +134,9 @@
         thumb: { x: 18, y: 72, width: 100, height: 56, visibility: hasThumb ? 'visible' : 'hidden', preserveAspectRatio: 'xMidYMid slice', 'xlink:href': info.thumb || '' },
         icon: { x: 18, y: 27, text: terminal ? '' : info.icon, fontSize: 18, fill: info.missing ? '#d7a06f' : '#82c9b5' },
         kind: { x: terminal ? size.width / 2 : 46, y: terminal ? 25 : 25, text: info.kind, textAnchor: terminal ? 'middle' : 'start', fontSize: 11, fill: '#91a6b0' },
-        status: { x: size.width - 16, y: 25, text: terminal ? '' : info.status || '', textAnchor: 'end', fontSize: 10, fill: info.statusClass === 'bound' ? '#8dcbb8' : info.statusClass === 'draft' ? '#d2b27b' : '#8b9fa8' },
-        title: { x: terminal ? size.width / 2 : 18, y: terminal ? 49 : 56, text: trimText(info.title, terminal ? 12 : 20), textAnchor: terminal ? 'middle' : 'start', fontSize: terminal ? 14 : 16, fontWeight: 600, fill: '#edf3f5' },
-        detail: { x: terminal ? -100 : textX, y: terminal ? -20 : 92, text: terminal ? '' : trimText(info.detail, hasThumb ? 15 : 29), visibility: terminal ? 'hidden' : 'visible', fontSize: 11, fill: info.missing ? '#e0ad7d' : '#a9bac2' },
-        frame: { x: terminal ? -100 : textX, y: terminal ? -20 : 119, text: terminal || !info.frame ? '' : '截图：' + trimText(info.frame, 14), visibility: terminal ? 'hidden' : 'visible', fontSize: 10, fill: '#748e99' }
+        title: { x: terminal ? size.width / 2 : 18, y: terminal ? 49 : 56, text: trimText(info.title, terminal ? 10 : 17), textAnchor: terminal ? 'middle' : 'start', fontSize: terminal ? 14 : 16, fontWeight: 600, fill: '#edf3f5' },
+        detail: { x: terminal ? -100 : textX, y: terminal ? -20 : 92, text: terminal ? '' : trimText(info.detail, hasThumb ? 14 : 24), visibility: terminal ? 'hidden' : 'visible', fontSize: 11, fill: info.missing ? '#e0ad7d' : '#a9bac2' },
+        frame: { x: terminal ? -100 : textX, y: terminal ? -20 : 119, text: terminal || !info.frame ? '' : '截图：' + trimText(info.frame, 11), visibility: terminal ? 'hidden' : 'visible', fontSize: 10, fill: '#748e99' }
       };
     }
     function makeNode(view) {
@@ -130,16 +161,33 @@
       if (!issues.length) {
         var ok = document.createElement('div'); ok.className = 'flow-check ok'; ok.textContent = '✓ 主链结构完整，步骤类型可接入当前运行器'; options.issues.appendChild(ok); return;
       }
-      issues.slice(0, 4).forEach(function (message) { var row = document.createElement('div'); row.className = 'flow-check warning'; row.textContent = message; options.issues.appendChild(row); });
-      if (issues.length > 4) { var more = document.createElement('div'); more.className = 'hint'; more.textContent = '另有 ' + (issues.length - 4) + ' 项需要检查'; options.issues.appendChild(more); }
+      var panel = document.createElement('details'); panel.className = 'flow-issues-panel';
+      var summary = document.createElement('summary');
+      summary.textContent = '⚠ ' + issues.length + ' 项需要检查 · ' + issues[0];
+      summary.title = issues.join('\n');
+      var list = document.createElement('div'); list.className = 'flow-issue-list';
+      issues.forEach(function (message) {
+        var row = document.createElement('div'); row.className = 'flow-issue-row'; row.textContent = message; list.appendChild(row);
+      });
+      var emptyCount = steps.filter(function (step) {
+        return (model.kindOf(step) === 'waitImage' || model.kindOf(step) === 'tapImage') && !stepRef(step);
+      }).length;
+      if (emptyCount) {
+        var cleanup = document.createElement('button'); cleanup.type = 'button'; cleanup.className = 'flow-cleanup-empty';
+        cleanup.textContent = '删除 ' + emptyCount + ' 个未选择参考图的节点';
+        cleanup.onclick = removeEmptyImageNodes;
+        list.appendChild(cleanup);
+      }
+      panel.appendChild(summary); panel.appendChild(list); options.issues.appendChild(panel);
     }
-    function commit(message) {
+    function commit(message, flags) {
       if (destroyed) return;
+      flags = flags || {};
       var data = flowData(), steps = model.toSteps(data), serial = ++changeSerial, result;
       currentIds = [model.START].concat(steps.map(function (step) { return model.nodeId(step.id); }), [model.END]);
-      try { result = options.onChange({ steps: steps, layout: model.layoutOf(data) }); }
+      try { result = options.onChange({ steps: steps, layout: model.layoutOf(data), layoutOnly: !!flags.layoutOnly }); }
       catch (error) { options.status.textContent = '保存失败：' + error.message; return; }
-      renderIssues(steps);
+      if (!flags.layoutOnly) renderIssues(steps);
       message = message || '主链已更新';
       if (result && typeof result.then === 'function') {
         options.status.textContent = '正在保存：' + message;
@@ -152,7 +200,15 @@
       } else options.status.textContent = message;
     }
     function edgeBetween(source, target, index) {
-      return { id: 'flow:edge:' + Date.now().toString(36) + ':' + index, source: { cell: source, port: 'out' }, target: { cell: target, port: 'in' }, zIndex: 0, attrs: edgeAttributes() };
+      return { id: 'flow:edge:' + Date.now().toString(36) + ':' + index, source: { cell: source, port: 'out' }, target: { cell: target, port: 'in' }, zIndex: 0, attrs: edgeAttributes(), labels: [edgeLabel()] };
+    }
+    function reflow(ids) {
+      ids.forEach(function (id, index) {
+        var node = graph.getCellById(id);
+        if (!node || !node.isNode()) return;
+        var kind = nodeData(node).kind, terminal = kind === 'start' || kind === 'end';
+        node.position(terminal ? 190 : 120, index === 0 ? 40 : 190 + (index - 1) * 180);
+      });
     }
     function applyOrder(ids, message) {
       mutating = true;
@@ -160,6 +216,7 @@
         graph.getEdges().forEach(function (edge) { graph.removeEdge(edge); });
         for (var i = 1; i < ids.length; i++) graph.addEdge(edgeBetween(ids[i - 1], ids[i], i));
         currentIds = ids.slice();
+        reflow(currentIds);
       } finally { mutating = false; }
       commit(message);
     }
@@ -189,6 +246,42 @@
     }
     function input(value, type) { var el = document.createElement('input'); el.type = type || 'text'; el.value = value == null ? '' : value; return el; }
     function paragraph(text, className, parent) { var p = document.createElement('p'); p.className = className || 'hint'; p.textContent = text; (parent || inspector).appendChild(p); return p; }
+    function nodeRouteName(id) {
+      if (id === model.START) return '开始';
+      if (id === model.END) return '完成';
+      var node = graph.getCellById(id);
+      if (!node || !node.isNode()) return '未知节点';
+      var data = nodeData(node), info = describe({ kind: data.kind, step: data.step });
+      return KIND_NAMES[data.kind] + ' · ' + info.title;
+    }
+    function renderOrderControls(node) {
+      var index = currentIds.indexOf(node.id), bar = document.createElement('div');
+      bar.className = 'flow-order-bar';
+      var up = document.createElement('button'), down = document.createElement('button');
+      up.type = 'button'; up.textContent = '↑ 上移'; up.disabled = index <= 1;
+      down.type = 'button'; down.textContent = '↓ 下移'; down.disabled = index < 1 || index >= currentIds.length - 2;
+      up.onclick = function () { moveNode(node, -1); };
+      down.onclick = function () { moveNode(node, 1); };
+      bar.appendChild(up); bar.appendChild(down); inspector.appendChild(bar);
+    }
+    function renderEdgeInspector(edge) {
+      inspector.textContent = '';
+      var source = edge.getSourceCellId(), target = edge.getTargetCellId();
+      inspectorHeading('在两步之间插入', '点击下方动作即可插入到当前连线位置');
+      var route = document.createElement('div'); route.className = 'flow-edge-route';
+      route.textContent = nodeRouteName(source) + '  →  ' + nodeRouteName(target);
+      inspector.appendChild(route);
+      paragraph('新节点会插入这两步之间，后续动作自动顺延。', 'flow-edge-hint');
+      var list = document.createElement('div'); list.className = 'flow-insert-list';
+      [['waitImage', '等待画面出现'], ['tapImage', '识别后点击'], ['waitMs', '固定等待']].forEach(function (item) {
+        var button = document.createElement('button'); button.type = 'button'; button.className = 'flow-insert-action';
+        button.textContent = '＋ ' + item[1];
+        button.onclick = function () { addNode(item[0], { afterId: source, ref: selectedTemplateRef(), message: '已在连线中插入“' + item[1] + '”' }); };
+        list.appendChild(button);
+      });
+      inspector.appendChild(list);
+      paragraph('提示：也可以选中动作节点，使用“上移 / 下移”调整顺序。', 'flow-binding-hint');
+    }
     function updateStep(node, update, message) {
       var data = nodeData(node), step = JSON.parse(JSON.stringify(data.step));
       update(step);
@@ -223,6 +316,7 @@
         terminal.textContent = kind === 'start' ? '流程从这里开始\n开始节点不能删除，也不能作为连线终点' : '所有动作完成后到达这里\n完成节点不能删除，也不能引出连线';
         inspector.appendChild(terminal); return;
       }
+      renderOrderControls(node);
       if (kind === 'waitImage' || kind === 'tapImage') {
         field('参考图识别物', templateSelect(node, step));
         var element = templateByRef(stepRef(step)), frame = frameFor(element);
@@ -296,28 +390,81 @@
       applyOrder(currentIds.filter(function (id) { return id !== node.id; }), '节点已删除，前后节点已自动连接');
       selectNode(currentIds[Math.max(0, index - 1)]);
     }
-    function addNode(kind) {
-      var step = model.makeStep(kind, options.createId('step'), scene.tier || 'B');
-      var id = model.nodeId(step.id), end = graph.getCellById(model.END), position = end ? end.getPosition() : { x: 190, y: 190 + currentIds.length * 180 };
-      var size = dimensions(kind), endSize = dimensions('end');
-      var view = { id: id, kind: kind, step: step, position: { x: position.x + endSize.width / 2 - size.width / 2, y: position.y } };
+    function removeEmptyImageNodes() {
+      var emptyIds = model.toSteps(flowData()).filter(function (step) {
+        var kind = model.kindOf(step);
+        return (kind === 'waitImage' || kind === 'tapImage') && !stepRef(step);
+      }).map(function (step) { return model.nodeId(step.id); });
+      if (!emptyIds.length) return;
+      if (!globalThis.confirm('删除这 ' + emptyIds.length + ' 个尚未选择参考图的动作节点？截图、识别物和其他步骤不会删除。')) return;
+      mutating = true;
+      try { emptyIds.forEach(function (id) { var node = graph.getCellById(id); if (node) graph.removeNode(node); }); }
+      finally { mutating = false; }
+      selectedId = null;
+      applyOrder(currentIds.filter(function (id) { return emptyIds.indexOf(id) < 0; }), '已删除 ' + emptyIds.length + ' 个未配置参考图的节点');
+      selectNode(model.END);
+    }
+    function moveNode(node, direction) {
+      if (!node) return;
+      var id = node.id, index = currentIds.indexOf(id), target = index + direction;
+      if (index < 1 || index > currentIds.length - 2 || target < 1 || target > currentIds.length - 2) {
+        options.status.textContent = '已经到主链边界，不能继续向这个方向移动';
+        return;
+      }
+      var ids = currentIds.slice();
+      ids[index] = ids[target]; ids[target] = id;
+      applyOrder(ids, '执行顺序已调整');
+      selectNode(id);
+    }
+    function addNodes(specs, addOptions) {
+      addOptions = addOptions || {};
+      var missingRef = specs.some(function (spec) {
+        var kind = typeof spec === 'string' ? spec : spec.kind;
+        if (kind !== 'waitImage' && kind !== 'tapImage') return false;
+        var ref = typeof spec === 'object' && spec.ref || addOptions.ref || '';
+        return !ref || !templateByRef(ref);
+      });
+      if (missingRef) {
+        options.status.textContent = '请先在左侧选择一个参考图识别物，再添加等待或点击节点';
+        if (quickSelect && quickSelect.focus) quickSelect.focus();
+        return [];
+      }
+      var ids = currentIds.slice(), insertAt = ids.length - 1;
+      if (addOptions.afterId && ids.indexOf(addOptions.afterId) >= 0) insertAt = ids.indexOf(addOptions.afterId) + 1;
+      if (addOptions.beforeId && ids.indexOf(addOptions.beforeId) >= 0) insertAt = ids.indexOf(addOptions.beforeId);
+      var entries = specs.map(function (spec) {
+        var kind = typeof spec === 'string' ? spec : spec.kind;
+        var ref = typeof spec === 'object' && spec.ref || addOptions.ref || '';
+        var step = model.makeStep(kind, options.createId('step'), scene.tier || 'B');
+        if (ref && (kind === 'waitImage' || kind === 'tapImage')) {
+          if (kind === 'waitImage') step.ref = ref;
+          else step.target.ref = ref;
+        }
+        return { id: model.nodeId(step.id), kind: kind, step: step };
+      });
       mutating = true;
       try {
-        graph.addNode(makeNode(view));
-        if (end) end.position(position.x, position.y + 180);
+        entries.forEach(function (entry, index) {
+          graph.addNode(makeNode({ id: entry.id, kind: entry.kind, step: entry.step, position: { x: 120, y: 40 + (insertAt + index) * 180 } }));
+        });
       } finally { mutating = false; }
-      var ids = currentIds.slice(); ids.splice(ids.length - 1, 0, id);
-      applyOrder(ids, '已添加“' + KIND_NAMES[kind] + '”节点，请选择节点完成设置');
-      selectNode(id);
+      var newIds = entries.map(function (entry) { return entry.id; });
+      ids.splice.apply(ids, [insertAt, 0].concat(newIds));
+      applyOrder(ids, addOptions.message || '已添加动作节点，请完成设置');
+      var selected = addOptions.selectLast ? newIds[newIds.length - 1] : newIds[0];
+      selectNode(selected);
+      if (graph.centerCell) graph.centerCell(graph.getCellById(selected));
+      return newIds;
+    }
+    function addNode(kind, addOptions) { return addNodes([{ kind: kind }], addOptions)[0]; }
+    function addPair() {
+      var ref = selectedTemplateRef();
+      if (!ref) { options.status.textContent = '请先在左侧选择一个参考图识别物'; return; }
+      addNodes([{ kind: 'waitImage', ref: ref }, { kind: 'tapImage', ref: ref }], { message: '已生成“等待画面出现 → 识别后点击”' });
     }
     function arrange() {
       mutating = true;
-      try {
-        currentIds.forEach(function (id, index) {
-          var node = graph.getCellById(id);
-          if (node) node.position(nodeData(node).kind === 'start' || nodeData(node).kind === 'end' ? 190 : 120, 40 + index * 180);
-        });
-      }
+      try { reflow(currentIds); }
       finally { mutating = false; }
       commit('已按执行顺序整理节点位置');
       window.setTimeout(fit, 0);
@@ -328,7 +475,13 @@
 
     graph.on('node:click', function (args) { selectNode(args.node.id); });
     graph.on('blank:click', function () { selectNode(null); });
-    graph.on('edge:click', function () { selectNode(null); options.status.textContent = '连线表示执行顺序；从节点底部圆点拖向另一个节点顶部即可重排'; });
+    graph.on('edge:click', function (args) {
+      var previous = selectedId && graph.getCellById(selectedId);
+      if (previous && previous.isNode()) renderNode(previous);
+      selectedId = null;
+      renderEdgeInspector(args.edge);
+      options.status.textContent = '正在编辑这条连线：可在两步之间插入动作';
+    });
     graph.on('edge:connected', function (args) {
       if (mutating) return;
       if (args.isNew === false) { applyOrder(currentIds, '已恢复原主链；请从节点底部圆点拖出新连线来调整顺序'); return; }
@@ -338,7 +491,7 @@
       var unchanged = ids.every(function (id, index) { return id === currentIds[index]; });
       applyOrder(ids, unchanged ? '这两个节点原本就是相邻顺序' : '已按新连线调整执行顺序');
     });
-    graph.on('node:moved', function () { if (!mutating) commit('节点位置已保存；执行顺序仍由连线决定'); });
+    graph.on('node:moved', function () { if (!mutating) commit('节点位置已保存；执行顺序仍由连线决定', { layoutOnly: true }); });
     graph.on('scale', function (args) { options.zoom.textContent = Math.round(args.sx * 100) + '%'; });
     function keydown(event) {
       if ((event.key === 'Delete' || event.key === 'Backspace') && !/INPUT|TEXTAREA|SELECT/.test(event.target.tagName)) {
@@ -355,7 +508,21 @@
       for (var i = 1; i < currentIds.length; i++) graph.addEdge(edgeBetween(currentIds[i - 1], currentIds[i], i));
     } finally { mutating = false; }
     function bindClick(element, handler) { element.onclick = handler; boundControls.push(element); }
-    Array.prototype.forEach.call(options.root.querySelectorAll('[data-flow-add]'), function (button) { bindClick(button, function () { addNode(button.dataset.flowAdd); }); });
+    populateTemplateSelect();
+    if (quickSelect) {
+      quickSelect.onchange = function () {
+        var ref = selectedTemplateRef();
+        if (ref) options.status.textContent = '已选择参考图；可生成“等待 → 点击”，或添加单个动作';
+      };
+      boundControls.push(quickSelect);
+    }
+    if (quickPair) bindClick(quickPair, addPair);
+    Array.prototype.forEach.call(options.root.querySelectorAll('[data-flow-add]'), function (button) {
+      bindClick(button, function () {
+        var kind = button.dataset.flowAdd;
+        addNode(kind, { ref: selectedTemplateRef(), message: '已添加“' + KIND_NAMES[kind] + '”节点' });
+      });
+    });
     bindClick(options.root.querySelector('#flowArrange'), arrange);
     bindClick(options.root.querySelector('#flowFit'), fit);
     bindClick(options.root.querySelector('#flowActual'), actual);
@@ -364,14 +531,14 @@
     clearInspector();
     renderIssues(model.toSteps(flowData()));
     options.zoom.textContent = '100%';
-    options.status.textContent = '主链已载入；点击节点编辑，拖动底部圆点连线可调整顺序';
+    options.status.textContent = '主链已载入；点击节点编辑，点击节点间的 ＋ 连线可插入动作';
     window.setTimeout(fit, 0);
 
     return {
       addNode: addNode,
       fit: fit,
       getSteps: function () { return model.toSteps(flowData()); },
-      destroy: function () { if (destroyed) return; destroyed = true; document.removeEventListener('keydown', keydown); boundControls.forEach(function (element) { element.onclick = null; }); boundControls = []; inspector.textContent = ''; graph.dispose(); }
+      destroy: function () { if (destroyed) return; destroyed = true; document.removeEventListener('keydown', keydown); boundControls.forEach(function (element) { element.onclick = null; element.onchange = null; }); boundControls = []; inspector.textContent = ''; graph.dispose(); }
     };
   }
   return { create: create };

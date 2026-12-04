@@ -8,6 +8,7 @@ _dl/
 
 # IDE
 .idea/
+.openidea/
 .vscode/
 *.iml
 

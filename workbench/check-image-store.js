@@ -17,7 +17,9 @@ function project(dataA,dataB){const frame={id:'f1',name:'主城',dataUrl:dataA,p
 (async()=>{
  const indexedDB=fakeIndexedDB(),data={'auto-sgs-workbench-v3':'{"version":3,"sections":[]}'},env={indexedDB,console,localStorage:{fail:false,getItem:key=>Object.prototype.hasOwnProperty.call(data,key)?data[key]:null,setItem(key,value){if(this.fail||String(value).includes('data:image/'))throw Error('quota');data[key]=String(value);}}};
  const store=WorkbenchImageStore.create(env),a='data:image/png;base64,'+'A'.repeat(200000),b='data:image/png;base64,'+'B'.repeat(200000),current=project(a,b);
- await store.saveProject(current,V4,clone);
+ let encoderSawImage=false;
+ await store.saveProject(current,V4,function(value){encoderSawImage=encoderSawImage||JSON.stringify(value).includes('data:image/');return clone(value);});
+ assert.strictEqual(encoderSawImage,false,'编码回调不应再克隆整份截图正文');
  const compact=JSON.parse(data[V4]),scene=compact.sections[0].scenes[0],oldKey=scene.frames[0].imageKey;
  assert(data[V4].length<10000,'localStorage 不应再保存图片正文');assert(!data[V4].includes(a));assert.strictEqual(scene.frames[0].dataUrl,'');assert(oldKey);assert.strictEqual(current.sections[0].scenes[0].frames[0].dataUrl,a,'内存图片不得被压缩保存清除');assert.strictEqual(indexedDB.records.size,3,'场景和快照图片均应入库');
  const restored=clone(compact);await WorkbenchImageStore.create(env).hydrateProject(restored);assert.strictEqual(restored.sections[0].scenes[0].frames[0].dataUrl,a);assert.strictEqual(restored.sections[0].scenes[0].frames[1].dataUrl,b);assert.strictEqual(restored.sections[0].scenes[0].snapshots[0].recipe.frames[0].dataUrl,a);

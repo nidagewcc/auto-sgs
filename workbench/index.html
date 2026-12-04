@@ -14,12 +14,17 @@
     </header>
     <div class="flow-editor-body">
       <aside class="flow-palette">
-        <div class="flow-panel-heading"><h2>动作</h2><span>点击添加</span></div>
-        <p class="flow-panel-intro">新动作会接到“完成”之前</p>
-        <button class="flow-action" data-flow-add="waitImage"><span class="flow-action-icon" aria-hidden="true">⌖</span><span class="flow-action-copy"><strong>等待参考图</strong><small>找到画面后继续</small></span><span class="flow-action-plus" aria-hidden="true">＋</span></button>
-        <button class="flow-action" data-flow-add="tapImage"><span class="flow-action-icon" aria-hidden="true">↖</span><span class="flow-action-copy"><strong>点击参考图</strong><small>识别成功后点击中心</small></span><span class="flow-action-plus" aria-hidden="true">＋</span></button>
-        <button class="flow-action" data-flow-add="waitMs"><span class="flow-action-icon" aria-hidden="true">◷</span><span class="flow-action-copy"><strong>等待时间</strong><small>固定等待，不识别画面</small></span><span class="flow-action-plus" aria-hidden="true">＋</span></button>
-        <details class="flow-palette-help"><summary>连线与快捷键</summary><p>从节点底部圆点拖到另一个节点顶部圆点，即可调整执行顺序。</p><p>开始和完成自动生成。删除动作后，前后节点会自动补线。</p><p>滚轮缩放，按住空格拖动画面，Delete 删除选中的动作。</p></details>
+        <div class="flow-panel-heading"><h2>从参考图生成</h2><span>最快</span></div>
+        <p class="flow-panel-intro">选一个识别物，一次生成“等待 → 点击”。</p>
+        <select id="flowTemplateSelect" class="flow-template-select" aria-label="选择参考图识别物"></select>
+        <button id="flowQuickPair" type="button" class="flow-quick-button">＋ 等待并点击</button>
+        <div class="flow-palette-separator"></div>
+        <div class="flow-panel-heading"><h2>单个动作</h2><span>点击添加</span></div>
+        <p class="flow-panel-intro">新动作接到完成前；上方已选参考图会自动填入。</p>
+        <button class="flow-action" data-flow-add="waitImage"><span class="flow-action-icon" aria-hidden="true">⌖</span><span class="flow-action-copy"><strong>等待画面出现</strong><small>识别到目标后继续</small></span><span class="flow-action-plus" aria-hidden="true">＋</span></button>
+        <button class="flow-action" data-flow-add="tapImage"><span class="flow-action-icon" aria-hidden="true">↖</span><span class="flow-action-copy"><strong>识别后点击</strong><small>找到目标并点击中心</small></span><span class="flow-action-plus" aria-hidden="true">＋</span></button>
+        <button class="flow-action" data-flow-add="waitMs"><span class="flow-action-icon" aria-hidden="true">◷</span><span class="flow-action-copy"><strong>固定等待</strong><small>等待一段时间，不识别画面</small></span><span class="flow-action-plus" aria-hidden="true">＋</span></button>
+        <details class="flow-palette-help"><summary>连线、插入与快捷键</summary><p>点击节点之间的连线，可直接在两步之间插入动作。</p><p>选中节点后可用“上移 / 下移”；也可从节点底部圆点拖到另一个节点顶部，把目标节点移到当前节点之后。</p><p>滚轮缩放，空白处直接拖动（也可按住空格），Delete 删除选中的动作。</p></details>
       </aside>
       <div class="flow-stage">
         <div class="flow-stage-top"><div class="flow-chain-heading"><strong>默认主链</strong><span>按连线顺序依次执行</span></div><div class="flow-canvas-toolbar"><button id="flowArrange" type="button">整理</button><span class="flow-tool-divider"></span><button id="flowFit" type="button">适应</button><button id="flowActual" type="button" title="实际大小">1:1</button><button id="flowZoomOut" type="button" aria-label="缩小">−</button><span id="flowZoomValue" class="flow-zoom-value">100%</span><button id="flowZoomIn" type="button" aria-label="放大">＋</button></div></div>
@@ -27,6 +32,6 @@
       </div>
       <aside id="flowInspector" class="flow-inspector"><div class="flow-inspector-empty"><span aria-hidden="true">⌁</span><h2>选择一个节点</h2><p>在画布中点击动作节点，即可配置识别物、动作和参数。</p></div></aside>
     </div>
-    <footer class="flow-editor-footer"><span id="flowEditorStatus" role="status">正在载入…</span><span class="flow-footer-shortcuts">滚轮缩放 <i>·</i> 空格平移 <i>·</i> Delete 删除动作</span></footer>
+    <footer class="flow-editor-footer"><span id="flowEditorStatus" role="status">正在载入…</span><span class="flow-footer-shortcuts">滚轮缩放 <i>·</i> 空白拖动 <i>·</i> Delete 删除动作</span></footer>
   </div>
 </dialog><script src="profile-geometry.js"></script><script src="package-export.js"></script><script src="image-store.js"></script><script src="vendor/x6.bundle.js"></script><script src="flow-model.js"></script><script src="flow-editor.js"></script><script src="app.js"></script><script src="../_bridge/workbench-control-config.js"></script><script src="device-control.js"></script></body></html>

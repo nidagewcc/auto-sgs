@@ -73,7 +73,11 @@
       }
     }
     function compactProject(project){
-      var compact=clone(project);walkFrames(compact,function(frame){if(frame.dataUrl){if(!validKey(frame.imageKey))throw Error('截图尚未安全写入 IndexedDB：'+(frame.name||frame.id));frame.dataUrl='';}});return compact;
+      walkFrames(project,function(frame){if(frame.dataUrl&&!validKey(frame.imageKey))throw Error('截图尚未安全写入 IndexedDB：'+(frame.name||frame.id));});
+      return JSON.parse(JSON.stringify(project,function(key,value){
+        if(key==='dataUrl'&&typeof value==='string')return '';
+        return value;
+      }));
     }
     function parse(key){try{var raw=env.localStorage.getItem(key);return raw?JSON.parse(raw):null;}catch(_){return null;}}
     async function prune(current){
@@ -84,10 +88,10 @@
     }
     async function saveProject(project,storageKey,encode){
       await ensureImages(project);
-      var encoded=encode?encode(project):clone(project),compact=compactProject(encoded);
-      env.localStorage.setItem(storageKey,JSON.stringify(compact));
-      try{await prune(compact);}catch(error){if(env.console&&env.console.warn)env.console.warn('截图引用已保存，未使用图片暂未清理：'+error.message);}
-      return compact;
+      var compact=compactProject(project),encoded=encode?encode(compact):compact;
+      env.localStorage.setItem(storageKey,JSON.stringify(encoded));
+      try{await prune(encoded);}catch(error){if(env.console&&env.console.warn)env.console.warn('截图引用已保存，未使用图片暂未清理：'+error.message);}
+      return encoded;
     }
     return {hydrateProject:hydrateProject,saveProject:saveProject};
   }

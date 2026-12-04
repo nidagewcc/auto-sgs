@@ -68,7 +68,7 @@ class Graph {
 
 function boot(steps, saveHandler) {
   const ids = {}, palette = ['waitImage', 'tapImage', 'waitMs'].map(kind => { const button = new E('button'); button.dataset.flowAdd = kind; return button; });
-  ['#flowArrange', '#flowFit', '#flowActual', '#flowZoomIn', '#flowZoomOut'].forEach(selector => { ids[selector] = new E('button'); });
+  ['#flowArrange', '#flowFit', '#flowActual', '#flowZoomIn', '#flowZoomOut', '#flowTemplateSelect', '#flowQuickPair'].forEach(selector => { ids[selector] = new E(selector === '#flowTemplateSelect' ? 'select' : 'button'); });
   const root = { querySelectorAll: selector => selector === '[data-flow-add]' ? palette : [], querySelector: selector => ids[selector] };
   const nodes = { container: new E(), inspector: new E(), issues: new E(), status: new E(), zoom: new E() };
   const changes = [];
@@ -83,11 +83,12 @@ function boot(steps, saveHandler) {
       { ref: 'real-only', label: '真机专用图', kind: 'template', frameId: 'real-frame', bindings: { 'device-real-2772x1280': { status: 'bound', frameId: 'real-frame' } } },
     ],
   };
+  let generatedCount = 0;
   const editor = require('./flow-editor.js').create({
     model, X6: { Graph, Shape: { Edge } }, root, container: nodes.container, inspector: nodes.inspector, issues: nodes.issues, status: nodes.status, zoom: nodes.zoom,
-    scene, profile: 'emu-ld-960x540', createId: prefix => prefix + '-generated', onChange: change => { changes.push(change); return saveHandler ? saveHandler(change) : Promise.resolve(true); },
+    scene, profile: 'emu-ld-960x540', createId: prefix => { generatedCount++; return generatedCount === 1 ? prefix + '-generated' : prefix + '-generated-' + generatedCount; }, onChange: change => { changes.push(change); return saveHandler ? saveHandler(change) : Promise.resolve(true); },
   });
-  return { editor, graph: Graph.instance, scene, changes, nodes, palette, ids };
+  return { editor, graph: Graph.instance, scene, changes, nodes, palette, ids, templateSelect: ids['#flowTemplateSelect'], quickPair: ids['#flowQuickPair'] };
 }
 
 const initial = [
@@ -97,16 +98,20 @@ const initial = [
 ];
 const ui = boot(JSON.parse(JSON.stringify(initial)));
 assert.strictEqual(ui.graph.options.autoResize, ui.nodes.container, 'X6 必须监听实际画布容器，而不是包含工具栏的父级');
+assert.deepStrictEqual(ui.graph.options.panning.eventTypes, ['leftMouseDown', 'rightMouseDown'], '空白处应可直接左键或右键拖动');
+assert.strictEqual(ui.graph.options.panning.modifiers, undefined, '画布平移不应强制按住空格');
+assert.strictEqual(ui.graph.options.moveThreshold, 3, '轻微抖动不应被识别为节点拖动');
 assert.strictEqual(ui.graph.getNodes().length, 5);
 assert.strictEqual(ui.graph.getEdges().length, 4);
 assert.deepStrictEqual(ui.editor.getSteps(), initial);
 assert(ui.nodes.status.textContent.includes('主链已载入'));
 assert(find(ui.nodes.issues, node => (node.textContent || '').includes('主链结构完整')), '有效主链应显示结构检查通过');
 
+ui.templateSelect.value = 'mail';
 ui.palette[0].onclick();
 assert.strictEqual(ui.editor.getSteps().length, 4);
 assert.strictEqual(ui.editor.getSteps()[3].type, 'waitImage');
-assert.strictEqual(ui.editor.getSteps()[3].ref, '');
+assert.strictEqual(ui.editor.getSteps()[3].ref, 'mail', '选择参考图后添加的节点应直接携带有效引用');
 assert.strictEqual(ui.graph.getEdges().length, 5, '新增节点必须自动接到完成前');
 const generated = ui.graph.getCellById(model.nodeId('step-generated'));
 assert(generated, '新增节点已加入画布');
@@ -120,9 +125,10 @@ assert(reference, '新增参考图节点应显示识别物选择框');
 assert.deepStrictEqual(all(reference, node => node.tagName === 'OPTION').map(option => option.value), ['', 'mail'], '模拟器画布不得提供真机专属识别物');
 reference.value = 'mail'; reference.onchange();
 assert.strictEqual(ui.editor.getSteps()[3].ref, 'mail');
-assert.strictEqual(generated.attrs.status.text, '已绑定');
 assert.strictEqual(generated.attrs.thumb.visibility, 'visible');
 assert.strictEqual(generated.attrs.body.stroke, '#72cfb5');
+assert(!Object.prototype.hasOwnProperty.call(generated.attrs, 'status'), '节点卡不再显示独立的右上角绑定状态');
+assert(generated.attrs.frame.text.includes('截图：'), '来源截图名称应保留在节点内容区内');
 assert(find(ui.nodes.inspector, node => node.className === 'flow-preview-card'), '参考图检查器应显示独立截图预览卡');
 assert(find(ui.nodes.inspector, node => node.className === 'flow-binding-badge bound' && node.textContent === '已绑定'), '预览卡应显示当前设备绑定状态');
 assert(ui.changes.length >= 2, '添加和属性修改都应交给工作台保存');
@@ -145,6 +151,7 @@ assert(seconds); seconds.value = '2.5'; seconds.onchange();
 assert.strictEqual(ui.editor.getSteps().find(step => step.id === 'pause').ms, 2500);
 pause.position(333, 444); ui.graph.emit('node:moved', { node: pause });
 assert.deepStrictEqual(ui.changes[ui.changes.length - 1].layout.positions[model.nodeId('pause')], { x: 333, y: 444 });
+assert.strictEqual(ui.changes[ui.changes.length - 1].layoutOnly, true, '单纯移动节点应走轻量布局保存');
 
 ui.graph.emit('node:click', { node: ui.graph.getCellById(model.nodeId('open')) });
 const remove = find(ui.nodes.inspector, node => node.tagName === 'BUTTON' && node.textContent === '删除此节点');
@@ -162,6 +169,7 @@ assert.strictEqual(ui.nodes.zoom.textContent, '80%');
 ui.editor.destroy();
 assert(ui.graph.disposed);
 assert(ui.palette.every(button => button.onclick === null) && Object.values(ui.ids).every(button => button.onclick === null), '关闭画布必须释放静态按钮对场景和 Graph 的引用');
+assert.strictEqual(ui.templateSelect.onchange, null, '关闭画布必须释放参考图选择框');
 assert.strictEqual(listeners.keydown, undefined, '关闭画布必须移除键盘监听');
 
 const legacy = { id: 'legacy', type: 'waitText', textRef: 'text', text: '完成', region: [0, 0, 10, 10], timeoutMs: 1000, extra: { keep: true } };
@@ -172,13 +180,66 @@ old.graph.emit('node:click', { node: old.graph.getCellById(model.nodeId('legacy'
 assert(find(old.nodes.inspector, node => (node.textContent || '').includes('高级：手动编辑步骤')));
 old.editor.destroy();
 
+const quick = boot([]);
+assert.deepStrictEqual(all(quick.templateSelect, node => node.tagName === 'OPTION').map(option => option.value), ['', 'mail'], '快速生成列表应列出当前设备的全部模板');
+quick.quickPair.onclick();
+assert.strictEqual(quick.editor.getSteps().length, 0, '未选择参考图时不得生成空白等待和点击');
+quick.palette[0].onclick();
+assert.strictEqual(quick.editor.getSteps().length, 0, '单个图片动作同样不得在未选择参考图时生成空引用节点');
+assert(quick.nodes.status.textContent.includes('请先在左侧选择'), '未选参考图应给出明确提示');
+quick.templateSelect.value = 'mail';
+const quickChanges = quick.changes.length;
+quick.quickPair.onclick();
+const pairSteps = quick.editor.getSteps();
+assert.deepStrictEqual(pairSteps.map(step => step.type), ['waitImage', 'tap'], '一次生成等待并点击两个动作');
+assert.deepStrictEqual(pairSteps.map(step => step.type === 'tap' ? step.target.ref : step.ref), ['mail', 'mail'], '快速生成的两个节点必须自动填入选中的参考图');
+assert.strictEqual(quick.changes.length, quickChanges + 1, '一对节点应一次性提交保存，避免中间状态');
+assert.strictEqual(quick.graph.getEdges().length, 3, '快速生成后仍应是一条完整顺序主链');
+quick.editor.destroy();
+
+const insertion = boot(JSON.parse(JSON.stringify(initial)));
+insertion.graph.emit('edge:click', { edge: insertion.graph.getEdges()[1] });
+assert(find(insertion.nodes.inspector, node => (node.textContent || '').includes('在两步之间插入')), '点击连线应打开连线插入面板');
+const insertWait = find(insertion.nodes.inspector, node => node.tagName === 'BUTTON' && node.textContent === '＋ 固定等待');
+assert(insertWait, '连线面板应提供固定等待插入');
+insertWait.onclick();
+assert.deepStrictEqual(insertion.editor.getSteps().map(step => step.id), ['wait', 'step-generated', 'open', 'pause'], '新动作应插入到所选连线的两个节点之间');
+assert.strictEqual(insertion.graph.getEdges().length, 5, '插入后不得产生分叉或断链');
+assert.deepStrictEqual(insertion.graph.getCellById(model.nodeId('step-generated')).getPosition(), { x: 120, y: 370 }, '插入后应重新整齐排列主链');
+insertion.editor.destroy();
+
+const moving = boot(JSON.parse(JSON.stringify(initial)));
+const pauseNode = moving.graph.getCellById(model.nodeId('pause'));
+moving.graph.emit('node:click', { node: pauseNode });
+const up = find(moving.nodes.inspector, node => node.tagName === 'BUTTON' && node.textContent === '↑ 上移');
+const down = find(moving.nodes.inspector, node => node.tagName === 'BUTTON' && node.textContent === '↓ 下移');
+assert(up && down && up.disabled === false && down.disabled === true, '节点检查器应提供边界正确的上移/下移按钮');
+up.onclick();
+assert.deepStrictEqual(moving.editor.getSteps().map(step => step.id), ['wait', 'pause', 'open'], '上移应交换相邻动作并保存新顺序');
+const downAfter = find(moving.nodes.inspector, node => node.tagName === 'BUTTON' && node.textContent === '↓ 下移');
+downAfter.onclick();
+assert.deepStrictEqual(moving.editor.getSteps().map(step => step.id), initial.map(step => step.id), '下移应恢复原顺序');
+moving.editor.destroy();
+
+const messy = boot([
+  { id: 'empty-wait', type: 'waitImage', ref: '', timeoutMs: 8000, threshold: 0.85 },
+  { id: 'empty-tap', type: 'tap', target: { kind: 'image', ref: '' } },
+  { id: 'pause', type: 'waitMs', ms: 1000 },
+]);
+const cleanup = find(messy.nodes.issues, node => node.tagName === 'BUTTON' && node.textContent === '删除 2 个未选择参考图的节点');
+assert(cleanup, '警告区应提供空引用节点的批量清理入口');
+cleanup.onclick();
+assert.deepStrictEqual(messy.editor.getSteps().map(step => step.id), ['pause'], '批量清理只应删除未选择参考图的动作');
+assert.strictEqual(messy.graph.getEdges().length, 2, '清理后主链仍应完整连通');
+messy.editor.destroy();
+
 const html = fs.readFileSync('workbench/index.html', 'utf8');
 assert(html.indexOf('vendor/x6.bundle.js') < html.indexOf('flow-model.js'));
 assert(html.indexOf('flow-model.js') < html.indexOf('flow-editor.js'));
 assert(html.indexOf('flow-editor.js') < html.indexOf('app.js'));
-assert(html.includes('id="flowDialog"') && html.includes('data-flow-add="waitImage"') && html.includes('data-flow-add="tapImage"') && html.includes('data-flow-add="waitMs"'));
+assert(html.includes('id="flowDialog"') && html.includes('id="flowTemplateSelect"') && html.includes('id="flowQuickPair"') && html.includes('data-flow-add="waitImage"') && html.includes('data-flow-add="tapImage"') && html.includes('data-flow-add="waitMs"'));
 assert(!html.includes('data-flow-add="tapPoint"'), '画布不得提供固定坐标点击');
-console.log('PASS 节点添加、参考图设置、等待参数、连线重排、删除补线、布局保存、旧步骤保留和资源清理');
+console.log('PASS 参考图快速生成、连线插入、上移下移、节点添加、参数设置、重排、删除补线、布局和资源清理');
 
 (async () => {
   let resolveSave;
