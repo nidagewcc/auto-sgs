@@ -101,7 +101,7 @@ export interface Section {
 }
 
 export interface FlowLayout {
-  version: 1;
+  version: 1 | 2;
   positions: Record<string, { x: number; y: number }>;
 }
 

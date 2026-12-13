@@ -1,7 +1,7 @@
 import { Handle, Position, type NodeProps, type Node } from '@xyflow/react';
 import type { StepKind } from '../types';
 
-export type FlowNodeKind = 'start' | 'end' | StepKind;
+export type FlowNodeKind = 'start' | 'end' | 'tapGroup' | StepKind;
 
 export interface FlowNodeData extends Record<string, unknown> {
   kind: FlowNodeKind;
@@ -22,6 +22,7 @@ const icons: Record<FlowNodeKind, string> = {
   end: '■',
   waitImage: '⌖',
   tapImage: '↖',
+  tapGroup: '↖',
   waitMs: '◷',
 };
 

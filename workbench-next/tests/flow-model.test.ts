@@ -3,6 +3,7 @@ import {
   END,
   START,
   defaultPositions,
+  flowUnits,
   makeStep,
   nodeId,
   reorderedIds,
@@ -52,6 +53,20 @@ describe('flow model', () => {
     expect(positions[START]).toEqual({ x: 60, y: 20 });
     expect(positions[nodeId('a')]).toEqual({ x: 10, y: 120 });
     expect(positions[END]).toEqual({ x: 60, y: 270 });
+  });
+
+  it('groups only adjacent wait/tap pairs with the same target', () => {
+    const wait = makeStep('waitImage', 'w');
+    const tap = makeStep('tapImage', 't');
+    wait.type === 'waitImage' && (wait.ref = 'mail');
+    tap.type === 'tap' && (tap.target.ref = 'mail');
+    const units = flowUnits([wait, tap, makeStep('waitMs', 'pause')]);
+    expect(units.map((unit) => unit.steps.length)).toEqual([2, 1]);
+    expect(units[0].pair).toBe(true);
+    expect(flowUnits([wait, tap], false)).toHaveLength(2);
+    expect(defaultPositions([wait, tap])[END]).toEqual({ x: 60, y: 270 });
+    tap.type === 'tap' && (tap.target.ref = 'other');
+    expect(flowUnits([wait, tap])[0].pair).toBe(false);
   });
 });
 

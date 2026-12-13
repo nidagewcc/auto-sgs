@@ -145,7 +145,7 @@ export default function App() {
           colorTextSecondary: '#91a6af',
           borderRadius: 9,
           controlHeight: 32,
-          fontSize: 13,
+          fontSize: 14,
           fontFamily: '"Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif',
         },
         components: {

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { App as AntApp, Button, Input, InputNumber, Select, Tabs, Tag } from 'antd';
 import { useWorkbench } from '../store';
-import { validateSteps } from '../flow/model';
+import { flowUnits, validateSteps } from '../flow/model';
 import { stepKind, stepRef, type WorkbenchElement } from '../types';
 import { DevicePanel } from './DevicePanel';
 
@@ -28,15 +28,18 @@ function FlowTab() {
     return !!frameId && scene.frames.some((frame) => frame.id === frameId && frame.profile === profileId);
   }) ?? [], [scene, profileId]);
   const issues = scene ? validateSteps(scene.steps, templates) : [];
+  const units = scene ? flowUnits(scene.steps) : [];
 
   if (!scene) return <div className="panel-empty">请先选择场景</div>;
   return (
     <div className="right-tab-content">
       <div className="flow-summary-card">
         <span>顺序主链</span>
-        <strong>{scene.steps.length} 个动作节点</strong>
+        <strong>{units.length} 个画布动作</strong>
         <p className={issues.length ? 'has-issues' : 'ok'}>
-          {scene.steps.length === 0 ? '还没有动作，打开画布开始生成。' : issues.length ? `${issues.length} 项需要检查` : '步骤类型和引用检查通过'}
+          {scene.steps.length === 0
+            ? '还没有动作，打开画布开始生成。'
+            : `${scene.steps.length} 个底层执行步骤 · ${issues.length ? `${issues.length} 项需要检查` : '引用检查通过'}`}
         </p>
         <Button type="primary" block onClick={() => setFlowOpen(true)}>打开节点画布</Button>
       </div>
@@ -73,14 +76,18 @@ function FlowTab() {
       </label>
 
       <div className="step-preview-list">
-        <div className="panel-section-heading"><strong>主链步骤</strong><span>{scene.steps.length}/20</span></div>
-        {scene.steps.map((step, index) => {
-          const element = scene.elements.find((item) => item.ref === stepRef(step));
-          const missing = step.type !== 'waitMs' && !element;
+        <div className="panel-section-heading"><strong>动作顺序</strong><span>底层步骤 {scene.steps.length}/20</span></div>
+        {units.map((unit, index) => {
+          const step = unit.steps[0];
+          const element = templates.find((item) => item.ref === stepRef(step));
+          const missing = unit.steps.some((item) => item.type !== 'waitMs' && !templates.some((candidate) => candidate.ref === stepRef(item)));
           return (
-            <button key={step.id} type="button" onClick={() => setFlowOpen(true)} className={missing ? 'missing' : ''}>
+            <button key={unit.nodeId} type="button" onClick={() => setFlowOpen(true)} className={missing ? 'missing' : ''}>
               <i>{index + 1}</i>
-              <span><strong>{stepNames[stepKind(step)]}</strong><small>{step.type === 'waitMs' ? `${step.ms / 1000} 秒` : element?.label ?? '未选择参考图'}</small></span>
+              <span>
+                <strong>{unit.pair ? '等待并点击' : stepNames[stepKind(step)]}</strong>
+                <small>{step.type === 'waitMs' ? `${step.ms / 1000} 秒` : element?.label ?? '未选择参考图'}</small>
+              </span>
               {missing && <em>待检查</em>}
             </button>
           );

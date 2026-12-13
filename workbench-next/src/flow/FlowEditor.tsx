@@ -12,7 +12,7 @@ import {
   type Connection,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
-import { App as AntApp, Button, Collapse, Input, InputNumber, Select } from 'antd';
+import { App as AntApp, Button, Collapse, Input, InputNumber, Select, Switch } from 'antd';
 import { useWorkbench } from '../store';
 import type { DeviceProfile, RecipeStep, Scene, StepKind, WorkbenchElement } from '../types';
 import { EMU_PROFILE, stepKind, stepRef } from '../types';
@@ -20,10 +20,12 @@ import {
   END,
   START,
   defaultPositions,
+  flowUnits,
   nodeId,
   profileFrame,
-  reorderSteps,
+  reorderedIds,
   validateSteps,
+  type FlowUnit,
 } from './model';
 import { FlowNodeCard, type FlowNode, type FlowNodeData } from './FlowNode';
 import { SequenceEdge, type SequenceEdge as SequenceEdgeType } from './SequenceEdge';
@@ -97,10 +99,13 @@ function FlowWorkspace() {
   const [quickRef, setQuickRef] = useState('');
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [selectedEdgeIndex, setSelectedEdgeIndex] = useState<number | null>(null);
+  const [showRawSteps, setShowRawSteps] = useState(false);
   const [status, setStatus] = useState('主链已载入；点击节点编辑，点击连线中的 ＋ 插入动作');
   const [flowNodes, setFlowNodes, onNodesChange] = useNodesState<FlowNode>([]);
   const [flowEdges, setFlowEdges, onEdgesChange] = useEdgesState<SequenceEdgeType>([]);
   const { fitView, zoomIn, zoomOut, zoomTo } = useReactFlow();
+
+  const units = useMemo(() => scene ? flowUnits(scene.steps, !showRawSteps) : [], [scene, showRawSteps]);
 
   const templates = useMemo(() => {
     if (!scene) return [];
@@ -132,14 +137,14 @@ function FlowWorkspace() {
   const commitSteps = useCallback((steps: RecipeStep[]) => {
     editScene((draft) => {
       draft.steps = steps;
-      draft.flowLayout = { version: 1, positions: defaultPositions(steps) };
+      draft.flowLayout = { version: 2, positions: defaultPositions(steps, !showRawSteps) };
     });
-  }, [editScene]);
+  }, [editScene, showRawSteps]);
 
   const handleInsertEdge = useCallback((index: number) => {
     setSelectedNodeId(null);
     setSelectedEdgeIndex(index);
-    setStatus(`准备在第 ${index + 1} 个连接位置插入动作`);
+    setStatus('已选择插入位置；选择目标后添加动作');
   }, []);
 
   const nodeData = useCallback((kind: FlowNodeData['kind'], step?: RecipeStep): FlowNodeData => {
@@ -149,11 +154,12 @@ function FlowWorkspace() {
     if (kind === 'end') {
       return { kind, kindLabel: '完成', title: '流程结束', detail: '' };
     }
-    if (!step) return { kind, kindLabel: kindNames[kind], title: '未知动作', detail: '' };
+    const kindLabel = kind === 'tapGroup' ? '等待并点击' : kindNames[kind];
+    if (!step) return { kind, kindLabel, title: '未知动作', detail: '' };
     if (step.type === 'waitMs') {
       return {
         kind,
-        kindLabel: kindNames[kind],
+        kindLabel,
         title: `${(step.ms / 1000).toFixed(step.ms % 1000 ? 1 : 0)} 秒`,
         detail: step.note || '固定等待，不识别画面',
         hasIssue: issueSteps.has(step.id),
@@ -167,7 +173,7 @@ function FlowWorkspace() {
       : '识别成功后点击模板中心');
     return {
       kind,
-      kindLabel: kindNames[kind],
+      kindLabel,
       title: element ? trim(element.label, 18) : '请选择参考图',
       detail: trim(detail, 26),
       frameName: frame?.name,
@@ -179,37 +185,53 @@ function FlowWorkspace() {
 
   const derivedNodes = useMemo<FlowNode[]>(() => {
     if (!scene) return [];
-    const positions = { ...defaultPositions(scene.steps), ...scene.flowLayout?.positions };
-    const ids = [START, ...scene.steps.map((step) => nodeId(step.id)), END];
+    const positions = {
+      ...defaultPositions(scene.steps, !showRawSteps),
+      ...(scene.flowLayout?.version === 2 ? scene.flowLayout.positions : {}),
+    };
+    const ids = [START, ...units.map((unit) => unit.nodeId), END];
     return ids.map((id, index) => {
-      const step = index > 0 && index <= scene.steps.length ? scene.steps[index - 1] : undefined;
-      const kind: FlowNodeData['kind'] = id === START ? 'start' : id === END ? 'end' : stepKind(step!);
+      const unit = index > 0 && index <= units.length ? units[index - 1] : undefined;
+      const kind: FlowNodeData['kind'] = id === START
+        ? 'start'
+        : id === END
+          ? 'end'
+          : unit?.pair ? 'tapGroup' : stepKind(unit!.steps[0]);
+      const data = nodeData(kind, unit?.steps[0]);
+      if (unit?.pair) {
+        const note = unit.steps.map((step) => step.note).find(Boolean);
+        data.kindLabel = '等待并点击';
+        data.detail = note || `出现后点击 · 最长 ${unit.steps[0].type === 'waitImage' ? unit.steps[0].timeoutMs / 1000 : 8} 秒`;
+      }
+      if (unit) data.hasIssue = unit.steps.some((step) => issueSteps.has(step.id));
       return {
         id,
         type: 'flow',
         position: positions[id] ?? { x: 10, y: 120 + index * 150 },
-        data: nodeData(kind, step),
+        data,
         selected: selectedNodeId === id,
         draggable: true,
       };
     });
-  }, [scene, selectedNodeId, nodeData]);
+  }, [scene, selectedNodeId, nodeData, units, showRawSteps, issueSteps]);
 
   const derivedEdges = useMemo<SequenceEdgeType[]>(() => {
     if (!scene) return [];
-    const ids = [START, ...scene.steps.map((step) => nodeId(step.id)), END];
+    const ids = [START, ...units.map((unit) => unit.nodeId), END];
     return ids.slice(1).map((target, index) => {
       const source = ids[index];
+      const targetUnit = units[index];
+      const insertIndex = targetUnit ? targetUnit.firstIndex : scene.steps.length;
       return {
         id: `${source}->${target}`,
         source,
         target,
         type: 'sequence',
-        data: { index, onInsert: handleInsertEdge },
+        data: { index: insertIndex, onInsert: handleInsertEdge },
         markerEnd: { type: MarkerType.ArrowClosed, color: '#526b75', width: 16, height: 16 },
       };
     });
-  }, [scene, handleInsertEdge]);
+  }, [scene, units, handleInsertEdge]);
 
   useEffect(() => setFlowNodes(derivedNodes), [derivedNodes, setFlowNodes]);
   useEffect(() => setFlowEdges(derivedEdges), [derivedEdges, setFlowEdges]);
@@ -219,23 +241,34 @@ function FlowWorkspace() {
       void fitView({ padding: 0.18, maxZoom: 0.9, duration: 220 });
     }, 60);
     return () => window.clearTimeout(timer);
-  }, [scene?.steps.length, fitView]);
+  }, [fitView]);
 
   if (!scene) {
     return <div className="flow-fullscreen"><div className="flow-missing-scene">请先选择一个场景。</div></div>;
   }
 
-  const selectedStep = selectedNodeId?.startsWith('step:')
-    ? scene.steps.find((step) => nodeId(step.id) === selectedNodeId) ?? null
+  const selectedUnit = selectedNodeId?.startsWith('step:')
+    ? units.find((unit) => unit.nodeId === selectedNodeId) ?? null
     : null;
-  const selectedIndex = selectedStep ? scene.steps.indexOf(selectedStep) : -1;
+  const selectedStep = selectedUnit?.steps[0] ?? null;
+  const selectedIndex = selectedUnit ? units.indexOf(selectedUnit) : -1;
+  const insertAt = selectedEdgeIndex ?? scene.steps.length;
+  const firstUnitAtInsertion = units.findIndex((unit) => unit.firstIndex === insertAt);
+  const insertionBoundary = firstUnitAtInsertion < 0 ? units.length : firstUnitAtInsertion;
+  const insertionLabel = !units.length
+    ? '开始之后（还没有动作）'
+    : insertionBoundary === 0
+      ? `开始之后 · 第 1 个动作之前`
+      : insertionBoundary === units.length
+        ? `流程末尾 · 第 ${units.length} 个动作之后`
+        : `第 ${insertionBoundary} 个动作之后 · 第 ${insertionBoundary + 1} 个动作之前`;
 
-  const addSteps = (kinds: StepKind[], index?: number) => {
+  const addSteps = (kinds: StepKind[], index = insertAt) => {
     if (kinds.some((kind) => kind !== 'waitMs') && !quickRef) {
       setStatus('请先在左侧选择参考图识别物');
       return;
     }
-    const insertAt = index ?? scene.steps.length;
+    const targetIndex = index;
     const created = kinds.map((kind) => {
       const step = makeStepForScene(kind, scene.tier);
       if (step.type === 'waitImage') step.ref = quickRef;
@@ -243,24 +276,27 @@ function FlowWorkspace() {
       return step;
     });
     const next = scene.steps.slice();
-    next.splice(insertAt, 0, ...created);
+    next.splice(targetIndex, 0, ...created);
     commitSteps(next);
     setSelectedEdgeIndex(null);
     setSelectedNodeId(nodeId(created[0].id));
-    setStatus(kinds.length === 2 ? '已生成“等待画面出现 → 识别后点击”' : `已添加“${kindNames[kinds[0]]}”`);
+    setStatus(kinds.length === 2 ? '已添加“等待并点击”动作组' : `已添加“${kindNames[kinds[0]]}”`);
   };
 
-  const deleteStep = (step: RecipeStep) => {
+  const deleteUnit = (unit: FlowUnit) => {
+    const ids = new Set(unit.steps.map((step) => step.id));
     modal.confirm({
-      title: '删除这个动作节点？',
-      content: '前后节点会自动连接，截图和识别物不会删除。',
-      okText: '删除节点',
+      title: unit.pair ? '删除这个“等待并点击”动作？' : '删除这个动作节点？',
+      content: unit.pair
+        ? '会同时删除等待和点击两个底层执行步骤；截图和识别物不会删除。'
+        : '前后节点会自动连接，截图和识别物不会删除。',
+      okText: '删除动作',
       cancelText: '取消',
       okButtonProps: { danger: true },
       onOk: () => {
-        commitSteps(scene.steps.filter((item) => item.id !== step.id));
+        commitSteps(scene.steps.filter((item) => !ids.has(item.id)));
         setSelectedNodeId(null);
-        setStatus('节点已删除，前后节点已自动连接');
+        setStatus('动作已删除，前后节点已自动连接');
       },
     });
   };
@@ -269,48 +305,61 @@ function FlowWorkspace() {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Delete' || /INPUT|TEXTAREA|SELECT/.test((event.target as HTMLElement).tagName)) return;
       if (!selectedNodeId?.startsWith('step:')) return;
-      const step = scene.steps.find((item) => nodeId(item.id) === selectedNodeId);
-      if (step) {
+      const unit = units.find((item) => item.nodeId === selectedNodeId);
+      if (unit) {
         event.preventDefault();
-        deleteStep(step);
+        deleteUnit(unit);
       }
     };
     document.addEventListener('keydown', onKeyDown);
     return () => document.removeEventListener('keydown', onKeyDown);
   });
 
-  const moveStep = (step: RecipeStep, direction: -1 | 1) => {
-    const index = scene.steps.indexOf(step);
-    const target = index + direction;
-    if (target < 0 || target >= scene.steps.length) return;
-    const next = scene.steps.slice();
-    [next[index], next[target]] = [next[target], next[index]];
+  const moveUnit = (unit: FlowUnit, direction: -1 | 1) => {
+    const unitIndex = units.indexOf(unit);
+    const targetUnit = units[unitIndex + direction];
+    if (!targetUnit) return;
+    const currentIds = new Set(unit.steps.map((step) => step.id));
+    const remaining = scene.steps.filter((step) => !currentIds.has(step.id));
+    const targetFirst = remaining.findIndex((step) => step.id === targetUnit.steps[0].id);
+    const insertAt = direction < 0 ? targetFirst : targetFirst + targetUnit.steps.length;
+    const next = remaining.slice();
+    next.splice(insertAt, 0, ...unit.steps);
     commitSteps(next);
-    setSelectedNodeId(nodeId(step.id));
-    setStatus('执行顺序已调整');
+    setSelectedNodeId(unit.nodeId);
+    setStatus('动作顺序已调整');
   };
 
-  const duplicateStep = (step: RecipeStep) => {
-    const copy: RecipeStep = JSON.parse(JSON.stringify(step));
-    copy.id = createId('step');
-    const index = scene.steps.indexOf(step);
+  const duplicateUnit = (unit: FlowUnit) => {
+    const copies = unit.steps.map((step) => {
+      const copy: RecipeStep = JSON.parse(JSON.stringify(step));
+      copy.id = createId('step');
+      return copy;
+    });
     const next = scene.steps.slice();
-    next.splice(index + 1, 0, copy);
+    next.splice(unit.firstIndex + unit.steps.length, 0, ...copies);
     commitSteps(next);
-    setSelectedNodeId(nodeId(copy.id));
+    setSelectedNodeId(nodeId(copies[0].id));
   };
 
-  const updateStep = (stepId: string, updater: (step: RecipeStep) => void) => {
+  const updateUnit = (unit: FlowUnit, updater: (step: RecipeStep) => void) => {
     editScene((draft) => {
-      const target = draft.steps.find((item) => item.id === stepId);
-      if (target) updater(target);
+      unit.steps.forEach((original) => {
+        const target = draft.steps.find((item) => item.id === original.id);
+        if (target) updater(target);
+      });
     });
   };
 
   const handleConnect = (connection: Connection) => {
     if (!connection.source || !connection.target) return;
     try {
-      const next = reorderSteps(scene.steps, connection.source, connection.target);
+      const ids = [START, ...units.map((unit) => unit.nodeId), END];
+      const nextIds = reorderedIds(ids, connection.source, connection.target);
+      const byNode = new Map(units.map((unit) => [unit.nodeId, unit]));
+      const next = nextIds
+        .filter((id) => id !== START && id !== END)
+        .flatMap((id) => byNode.get(id)!.steps);
       commitSteps(next);
       setStatus('已按新连线调整执行顺序');
     } catch (error) {
@@ -320,9 +369,18 @@ function FlowWorkspace() {
 
   const arrange = () => {
     editScene((draft) => {
-      draft.flowLayout = { version: 1, positions: defaultPositions(draft.steps) };
+      draft.flowLayout = { version: 2, positions: defaultPositions(draft.steps, !showRawSteps) };
     });
     setStatus('已按执行顺序整理节点位置');
+    window.setTimeout(() => void fitView({ padding: 0.18, maxZoom: 0.9 }), 30);
+  };
+
+  const changeStepDetail = (raw: boolean) => {
+    setShowRawSteps(raw);
+    editScene((draft) => {
+      draft.flowLayout = { version: 2, positions: defaultPositions(draft.steps, !raw) };
+    });
+    setStatus(raw ? '正在分别显示等待、点击等底层执行步骤' : '已将连续的等待与点击合并为目标动作');
     window.setTimeout(() => void fitView({ padding: 0.18, maxZoom: 0.9 }), 30);
   };
 
@@ -346,18 +404,16 @@ function FlowWorkspace() {
   const selectedRouteName = (id: string): string => {
     if (id === START) return '开始';
     if (id === END) return '完成';
-    const step = scene.steps.find((item) => nodeId(item.id) === id);
-    if (!step) return '未知节点';
+    const unit = units.find((item) => item.nodeId === id);
+    if (!unit) return '未知节点';
+    const step = unit.steps[0];
     const element = scene.elements.find((item) => item.ref === stepRef(step));
-    return `${kindNames[stepKind(step)]} · ${element?.label ?? '未选择参考图'}`;
+    const actionName = unit.pair ? '等待并点击' : kindNames[stepKind(step)];
+    return `${actionName} · ${element?.label ?? '未选择参考图'}`;
   };
 
-  const sourceId = selectedEdgeIndex === 0 ? START : selectedEdgeIndex !== null
-    ? nodeId(scene.steps[selectedEdgeIndex - 1]?.id ?? '')
-    : '';
-  const targetId = selectedEdgeIndex === scene.steps.length ? END : selectedEdgeIndex !== null
-    ? nodeId(scene.steps[selectedEdgeIndex]?.id ?? '')
-    : '';
+  const sourceId = insertionBoundary === 0 ? START : units[insertionBoundary - 1]?.nodeId ?? '';
+  const targetId = insertionBoundary === units.length ? END : units[insertionBoundary]?.nodeId ?? '';
 
   return (
     <div className="flow-fullscreen">
@@ -376,41 +432,72 @@ function FlowWorkspace() {
 
       <div className="flow-body">
         <aside className="flow-palette">
-          <div className="flow-panel-title"><h2>从参考图生成</h2><span>最快</span></div>
-          <p>选一个识别物，一次生成“等待 → 点击”。</p>
-          <Select
-            showSearch
-            value={quickRef || undefined}
-            placeholder="选择截图中的参考图…"
-            options={templates.map((element) => {
-              const frame = profileFrame(element, scene.frames, profileId);
-              return { value: element.ref, label: `${element.label}${frame ? ` · ${frame.name}` : ''}` };
-            })}
-            onChange={(value) => setQuickRef(value)}
-            style={{ width: '100%' }}
-            optionFilterProp="label"
-          />
+          <div className="flow-panel-title"><h2>添加画面动作</h2><span>常用</span></div>
+          <p>先选截图里框出的目标，再添加“等待 → 点击”。</p>
+
+          <div className={`flow-insertion-context ${selectedEdgeIndex !== null ? 'inserting' : ''}`}>
+            <span>{selectedEdgeIndex === null ? '添加到' : '插入到'}</span>
+            <strong>{insertionLabel}</strong>
+            {selectedEdgeIndex !== null && (
+              <button type="button" onClick={() => setSelectedEdgeIndex(null)}>改到末尾</button>
+            )}
+          </div>
+
+          <label className="flow-field flow-target-field">
+            <span>要识别的画面目标（模板）</span>
+            <Select
+              showSearch
+              value={quickRef || undefined}
+              placeholder="选择截图中的参考图…"
+              options={templates.map((element) => {
+                const frame = profileFrame(element, scene.frames, profileId);
+                return { value: element.ref, label: `${element.label}${frame ? ` · ${frame.name}` : ''}` };
+              })}
+              onChange={(value) => setQuickRef(value)}
+              style={{ width: '100%' }}
+              optionFilterProp="label"
+            />
+          </label>
+          {templates.length ? (
+            <p className="flow-target-hint">识别物只是截图上的目标区域，选中后才会被新步骤引用。</p>
+          ) : (
+            <div className="flow-target-empty">
+              <p>当前场景还没有可用参考图。先在截图上拖框，创建“参考图”识别物。</p>
+              <Button block onClick={() => setFlowOpen(false)}>去截图框选目标</Button>
+            </div>
+          )}
+
           <Button type="primary" block disabled={!quickRef} onClick={() => addSteps(['waitImage', 'tapImage'])}>
             ＋ 等待并点击
           </Button>
-          <div className="flow-palette-divider" />
-          <div className="flow-panel-title"><h2>单个动作</h2><span>点击添加</span></div>
-          <p>新动作接到完成节点前，或插入当前选中的连线。</p>
-          <div className="flow-action-list">
-            {(['waitImage', 'tapImage', 'waitMs'] as StepKind[]).map((kind) => (
-              <button
-                key={kind}
-                type="button"
-                className="flow-action-card"
-                onClick={() => addSteps([kind], selectedEdgeIndex ?? undefined)}
-                disabled={kind !== 'waitMs' && !quickRef}
-              >
-                <span className="flow-action-icon">{kind === 'waitImage' ? '⌖' : kind === 'tapImage' ? '↖' : '◷'}</span>
-                <span><strong>{kindNames[kind]}</strong><small>{kind === 'waitImage' ? '识别到目标后继续' : kind === 'tapImage' ? '找到目标并点击中心' : '等待一段时间，不识别画面'}</small></span>
-                <i>＋</i>
-              </button>
-            ))}
-          </div>
+          <p className="flow-pair-hint">画布上显示为一个动作；底层仍保留等待和点击两个执行步骤。</p>
+
+          <Collapse
+            ghost
+            className="flow-help flow-single-actions"
+            items={[{
+              key: 'single',
+              label: '只添加等待、点击或固定等待',
+              children: (
+                <div className="flow-action-list">
+                  {(['waitImage', 'tapImage', 'waitMs'] as StepKind[]).map((kind) => (
+                    <button
+                      key={kind}
+                      type="button"
+                      className="flow-action-card"
+                      onClick={() => addSteps([kind])}
+                      disabled={kind !== 'waitMs' && !quickRef}
+                    >
+                      <span className="flow-action-icon">{kind === 'waitImage' ? '⌖' : kind === 'tapImage' ? '↖' : '◷'}</span>
+                      <span><strong>{kindNames[kind]}</strong><small>{kind === 'waitImage' ? '识别到目标后继续' : kind === 'tapImage' ? '找到目标并点击中心' : '等待一段时间，不识别画面'}</small></span>
+                      <i>＋</i>
+                    </button>
+                  ))}
+                </div>
+              ),
+            }]}
+          />
+
           <Collapse
             ghost
             className="flow-help"
@@ -419,9 +506,9 @@ function FlowWorkspace() {
               label: '连线、排序与快捷键',
               children: (
                 <div className="flow-help-copy">
-                  <p>点击连线中的 ＋，可在该位置插入动作。</p>
-                  <p>从节点底部圆点拖到另一节点顶部，可把目标动作移到来源之后。</p>
-                  <p>空白处拖动平移，滚轮缩放；Delete 删除选中动作。</p>
+                  <p>点击连线中的 ＋，可在该位置插入动作；再点左侧“改到末尾”可取消插入。</p>
+                  <p>点击已有节点会同步选用它的识别物。从节点底部圆点拖到另一节点顶部，可调整执行顺序。</p>
+                  <p>空白处拖动平移，滚轮缩放；Delete 删除选中动作。增删步骤不会重置当前缩放。</p>
                 </div>
               ),
             }]}
@@ -431,12 +518,18 @@ function FlowWorkspace() {
         <main className="flow-stage">
           <div className="flow-stage-toolbar">
             <div><strong>默认主链</strong><span>按连线顺序依次执行</span></div>
-            <div className="flow-zoom-controls">
-              <Button size="small" onClick={() => fitView({ padding: 0.18, maxZoom: 0.9 })}>适应</Button>
-              <Button size="small" onClick={() => zoomTo(1)}>1:1</Button>
-              <Button size="small" onClick={() => zoomOut({ duration: 120 })}>−</Button>
-              <ZoomLabel />
-              <Button size="small" onClick={() => zoomIn({ duration: 120 })}>＋</Button>
+            <div className="flow-stage-tools">
+              <label className="flow-view-toggle">
+                <Switch size="small" checked={showRawSteps} onChange={changeStepDetail} />
+                <span>显示执行步骤</span>
+              </label>
+              <div className="flow-zoom-controls">
+                <Button size="small" onClick={() => fitView({ padding: 0.18, maxZoom: 0.9 })}>适应</Button>
+                <Button size="small" onClick={() => zoomTo(1)}>1:1</Button>
+                <Button size="small" onClick={() => zoomOut({ duration: 120 })}>−</Button>
+                <ZoomLabel />
+                <Button size="small" onClick={() => zoomIn({ duration: 120 })}>＋</Button>
+              </div>
             </div>
           </div>
           <div className="flow-canvas">
@@ -447,7 +540,13 @@ function FlowWorkspace() {
               edgeTypes={edgeTypes}
               onNodesChange={onNodesChange}
               onEdgesChange={onEdgesChange}
-              onNodeClick={(_, node) => { setSelectedNodeId(node.id); setSelectedEdgeIndex(null); }}
+              onNodeClick={(_, node) => {
+                setSelectedNodeId(node.id);
+                setSelectedEdgeIndex(null);
+                const clickedStep = scene.steps.find((item) => nodeId(item.id) === node.id);
+                const ref = clickedStep ? stepRef(clickedStep) : '';
+                if (ref) setQuickRef(ref);
+              }}
               onEdgeClick={(_, edge) => {
                 const index = edge.data?.index;
                 if (typeof index === 'number') handleInsertEdge(index);
@@ -459,7 +558,9 @@ function FlowWorkspace() {
                 && connection.source !== connection.target}
               onNodeDragStop={(_, node) => {
                 editScene((draft) => {
-                  draft.flowLayout = draft.flowLayout ?? { version: 1, positions: defaultPositions(draft.steps) };
+                  if (draft.flowLayout?.version !== 2) {
+                    draft.flowLayout = { version: 2, positions: defaultPositions(draft.steps, !showRawSteps) };
+                  }
                   draft.flowLayout.positions[node.id] = { x: node.position.x, y: node.position.y };
                 });
                 setStatus('节点位置已保存；执行顺序仍由连线决定');
@@ -483,16 +584,23 @@ function FlowWorkspace() {
             <StepInspector
               key={selectedStep.id}
               step={selectedStep}
+              paired={selectedUnit?.pair ?? false}
               index={selectedIndex}
-              total={scene.steps.length}
+              total={units.length}
               element={scene.elements.find((item) => item.ref === stepRef(selectedStep))}
               frame={profileFrame(scene.elements.find((item) => item.ref === stepRef(selectedStep)), scene.frames, profileId)}
               templates={templates}
               profileId={profileId}
-              onMove={(direction) => moveStep(selectedStep, direction)}
-              onDuplicate={() => duplicateStep(selectedStep)}
-              onDelete={() => deleteStep(selectedStep)}
-              onUpdate={(updater) => updateStep(selectedStep.id, updater)}
+              onMove={(direction) => selectedUnit && moveUnit(selectedUnit, direction)}
+              onDuplicate={() => selectedUnit && duplicateUnit(selectedUnit)}
+              onInsertAfter={() => {
+                if (!selectedUnit) return;
+                setSelectedNodeId(null);
+                setSelectedEdgeIndex(selectedUnit.firstIndex + selectedUnit.steps.length);
+                setStatus(`准备在第 ${selectedIndex + 1} 个动作之后插入`);
+              }}
+              onDelete={() => selectedUnit && deleteUnit(selectedUnit)}
+              onUpdate={(updater) => selectedUnit && updateUnit(selectedUnit, updater)}
             />
           ) : selectedNodeId === START || selectedNodeId === END ? (
             <div className="flow-inspector-empty">
@@ -502,23 +610,41 @@ function FlowWorkspace() {
             </div>
           ) : selectedEdgeIndex !== null ? (
             <div className="flow-edge-inspector">
-              <span className="flow-kicker">在两步之间插入</span>
-              <h2>选择要插入的动作</h2>
+              <span className="flow-kicker">在指定位置插入</span>
+              <h2>在这里添加动作</h2>
               <div className="flow-edge-route">{selectedRouteName(sourceId)}<br />↓<br />{selectedRouteName(targetId)}</div>
+              <label className="flow-field flow-target-field">
+                <span>要识别的画面目标（模板）</span>
+                <Select
+                  showSearch
+                  value={quickRef || undefined}
+                  placeholder="选择截图中的参考图…"
+                  options={templates.map((element) => ({ value: element.ref, label: element.label }))}
+                  onChange={(value) => setQuickRef(value)}
+                  optionFilterProp="label"
+                />
+              </label>
+              <Button
+                type="primary"
+                block
+                className="flow-edge-pair"
+                disabled={!quickRef}
+                onClick={() => addSteps(['waitImage', 'tapImage'], selectedEdgeIndex ?? undefined)}
+              >
+                ＋ 等待并点击
+              </Button>
               <div className="flow-insert-buttons">
-                {(['waitImage', 'tapImage', 'waitMs'] as StepKind[]).map((kind) => (
-                  <Button key={kind} block disabled={kind !== 'waitMs' && !quickRef} onClick={() => addSteps([kind], selectedEdgeIndex)}>
-                    ＋ {kindNames[kind]}
-                  </Button>
-                ))}
+                <Button block disabled={!quickRef} onClick={() => addSteps(['waitImage'], selectedEdgeIndex ?? undefined)}>只插入等待</Button>
+                <Button block disabled={!quickRef} onClick={() => addSteps(['tapImage'], selectedEdgeIndex ?? undefined)}>只插入点击</Button>
+                <Button block onClick={() => addSteps(['waitMs'], selectedEdgeIndex ?? undefined)}>插入固定等待</Button>
               </div>
-              <p className="flow-inspector-hint">新节点会插入当前连线位置，后续步骤自动顺延。</p>
+              <p className="flow-inspector-hint">通常选择“等待并点击”。新节点会插入当前连线位置，后续步骤自动顺延。</p>
             </div>
           ) : (
             <div className="flow-overview">
               <span className="flow-kicker">流程概览</span>
-              <h2>{scene.steps.length} 个动作节点</h2>
-              <p>{issues.length ? `${issues.length} 项需要检查` : '步骤类型和引用检查通过'}</p>
+              <h2>{units.length} 个画布动作</h2>
+              <p>{scene.steps.length !== units.length ? `对应 ${scene.steps.length} 个底层执行步骤 · ` : ''}{issues.length ? `${issues.length} 项需要检查` : '引用检查通过'}</p>
               {issues.length > 0 && (
                 <div className="flow-issues">
                   {issues.map((issue, index) => (
@@ -526,7 +652,12 @@ function FlowWorkspace() {
                       key={`${issue.code}-${issue.stepId ?? index}`}
                       type="button"
                       onClick={() => {
-                        if (issue.nodeId) setSelectedNodeId(issue.nodeId);
+                        if (issue.stepId) {
+                          const unit = units.find((item) => item.steps.some((step) => step.id === issue.stepId));
+                          setSelectedNodeId(unit?.nodeId ?? issue.nodeId ?? null);
+                        } else if (issue.nodeId) {
+                          setSelectedNodeId(issue.nodeId);
+                        }
                       }}
                     >
                       <span>⚠</span>{issue.message}
@@ -538,8 +669,8 @@ function FlowWorkspace() {
                 <Button danger block onClick={removeEmptyNodes}>批量删除空引用节点</Button>
               )}
               <div className="flow-overview-tip">
-                <strong>小提示</strong>
-                <p>点击动作节点可修改参考图、等待时间和说明；节点位置不决定执行顺序，连线才决定。</p>
+                <strong>等待和点击为什么合并？</strong>
+                <p>连续的“等待同一目标 → 点击同一目标”会显示为一张卡片，方便按画面顺序编辑。底层仍是两个执行步骤；打开上方“显示执行步骤”即可分别调整。</p>
               </div>
             </div>
           )}
@@ -563,6 +694,7 @@ function makeStepForScene(kind: StepKind, tier: 'A' | 'B'): RecipeStep {
 
 interface StepInspectorProps {
   step: RecipeStep;
+  paired: boolean;
   index: number;
   total: number;
   element?: WorkbenchElement;
@@ -571,27 +703,29 @@ interface StepInspectorProps {
   profileId: DeviceProfile['id'];
   onMove: (direction: -1 | 1) => void;
   onDuplicate: () => void;
+  onInsertAfter: () => void;
   onDelete: () => void;
   onUpdate: (updater: (step: RecipeStep) => void) => void;
 }
 
 function StepInspector({
-  step, index, total, element, frame, templates, profileId, onMove, onDuplicate, onDelete, onUpdate,
+  step, paired, index, total, element, frame, templates, profileId, onMove, onDuplicate, onInsertAfter, onDelete, onUpdate,
 }: StepInspectorProps) {
   const kind = stepKind(step);
   return (
     <div className="step-inspector">
-      <span className="flow-kicker">节点设置 · 第 {index + 1} 步</span>
-      <h2>{kindNames[kind]}</h2>
+      <span className="flow-kicker">动作设置 · 第 {index + 1} 个 / 共 {total} 个</span>
+      <h2>{paired ? '等待并点击' : kindNames[kind]}</h2>
       <div className="flow-order-buttons">
         <Button size="small" disabled={index === 0} onClick={() => onMove(-1)}>↑ 上移</Button>
         <Button size="small" disabled={index === total - 1} onClick={() => onMove(1)}>↓ 下移</Button>
         <Button size="small" onClick={onDuplicate}>复制</Button>
       </div>
+      <Button block className="flow-insert-after" onClick={onInsertAfter}>＋ 在这个动作后插入</Button>
 
       {kind !== 'waitMs' && (
         <label className="flow-field">
-          <span>参考图识别物</span>
+          <span>要识别的画面目标（模板）</span>
           <Select
             value={stepRef(step) || undefined}
             placeholder="请选择参考图"
@@ -676,8 +810,8 @@ function StepInspector({
         />
       </label>
 
-      <Button danger block onClick={onDelete}>删除此节点</Button>
-      <p className="flow-inspector-hint">修改会自动保存；真实运行器仍会校验引用、参数和安全声明。</p>
+      <Button danger block onClick={onDelete}>{paired ? '删除此动作组' : '删除此节点'}</Button>
+      <p className="flow-inspector-hint">{paired ? '目标会同时用于等待和点击；等待超时与阈值只作用于底层等待步骤。' : '修改会自动保存；真实运行器仍会校验引用、参数和安全声明。'}</p>
     </div>
   );
 }

@@ -51,10 +51,16 @@ test('import screenshot, create template, generate pair, save and export', async
   await page.locator('.flow-palette .ant-select').click();
   await page.locator('.ant-select-item-option').filter({ hasText: '邮件入口' }).click();
   await page.getByRole('button', { name: '＋ 等待并点击' }).click();
-  await expect(page.locator('.flow-node-card.action')).toHaveCount(2);
+  await expect(page.locator('.flow-node-card.action')).toHaveCount(1);
   await expect(page.locator('.flow-node-card.action').first()).toContainText('邮件入口');
   await expect(page.locator('.flow-node-dot')).toHaveCount(0);
   await page.screenshot({ path: 'test-results/flow-pair.png', fullPage: true });
+
+  await page.locator('.flow-edge-insert button').first().click();
+  await expect(page.locator('.flow-edge-inspector')).toBeVisible();
+  await page.getByRole('button', { name: '插入固定等待' }).click();
+  await expect(page.locator('.step-inspector .flow-kicker')).toContainText('第 1 个');
+  await expect(page.locator('.flow-node-card.action')).toHaveCount(2);
 
   await page.getByRole('button', { name: '× 关闭' }).click();
   await expect(page.locator('.flow-fullscreen')).toHaveCount(0);
@@ -68,7 +74,7 @@ test('import screenshot, create template, generate pair, save and export', async
   if (!path) throw new Error('download has no local path');
   const pkg = JSON.parse(await readFile(path, 'utf8'));
   expect(pkg.format).toBe('sgs-workbench/engineer-package');
-  expect(pkg.recipe.scenes[0].steps).toHaveLength(2);
+  expect(pkg.recipe.scenes[0].steps).toHaveLength(3);
   expect(Object.keys(pkg.assets)).toHaveLength(1);
   const elementId = pkg.recipe.scenes[0].elements[0].id;
   expect(pkg.recipe.scenes[0].elements[0].bindings['emu-ld-960x540'].template.asset).toContain(elementId);
@@ -76,10 +82,12 @@ test('import screenshot, create template, generate pair, save and export', async
   await page.waitForTimeout(500);
   await page.reload();
   await expect(page.locator('.frame-row')).toContainText('home');
-  await expect(page.locator('.context-meta')).toContainText('2 个步骤');
+  await expect(page.locator('.context-meta')).toContainText('3 个步骤');
   await page.locator('.right-panel .ant-tabs-tab').filter({ hasText: '流程' }).click();
   await page.getByRole('button', { name: '打开节点画布' }).click();
   await expect(page.locator('.flow-node-card.action')).toHaveCount(2);
+  await page.locator('.flow-view-toggle .ant-switch').click();
+  await expect(page.locator('.flow-node-card.action')).toHaveCount(3);
 
   expect(pageErrors).toEqual([]);
 });

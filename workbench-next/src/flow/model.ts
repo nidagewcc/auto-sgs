@@ -84,13 +84,37 @@ export function reorderSteps(steps: RecipeStep[], sourceNode: string, targetNode
   return next.filter((id) => id !== START && id !== END).map((id) => byId.get(id)!);
 }
 
-export function defaultPositions(steps: RecipeStep[]): Record<string, { x: number; y: number }> {
+export interface FlowUnit {
+  nodeId: string;
+  firstIndex: number;
+  steps: RecipeStep[];
+  pair: boolean;
+}
+
+export function flowUnits(steps: RecipeStep[], combinePairs = true): FlowUnit[] {
+  const units: FlowUnit[] = [];
+  for (let index = 0; index < steps.length;) {
+    const step = steps[index];
+    const next = steps[index + 1];
+    const pair = combinePairs
+      && step.type === 'waitImage'
+      && next?.type === 'tap'
+      && stepRef(step) === stepRef(next);
+    const unitSteps = pair ? [step, next] : [step];
+    units.push({ nodeId: nodeId(step.id), firstIndex: index, steps: unitSteps, pair });
+    index += unitSteps.length;
+  }
+  return units;
+}
+
+export function defaultPositions(steps: RecipeStep[], combinePairs = true): Record<string, { x: number; y: number }> {
+  const units = flowUnits(steps, combinePairs);
   const positions: Record<string, { x: number; y: number }> = {
     [START]: { x: 60, y: 20 },
-    [END]: { x: 60, y: 120 + steps.length * 150 },
+    [END]: { x: 60, y: 120 + units.length * 150 },
   };
-  steps.forEach((step, index) => {
-    positions[nodeId(step.id)] = { x: 10, y: 120 + index * 150 };
+  units.forEach((unit, index) => {
+    positions[unit.nodeId] = { x: 10, y: 120 + index * 150 };
   });
   return positions;
 }
