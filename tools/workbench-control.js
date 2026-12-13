@@ -147,7 +147,10 @@ function createControlServer(options = {}) {
   });
 }
 function openWorkbench() {
-  const url = pathToFileURL(path.join(ROOT, 'workbench', 'index.html')).href;
+  const entry = process.argv.includes('--open-next')
+    ? path.join('workbench-next', 'dist-offline', 'index.html')
+    : path.join('workbench', 'index.html');
+  const url = pathToFileURL(path.join(ROOT, entry)).href;
   spawn('rundll32', ['url.dll,FileProtocolHandler', url], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
 }
 if (require.main === module) {

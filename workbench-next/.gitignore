@@ -1,0 +1,5 @@
+dist/
+dist-offline/
+test-results/
+playwright-report/
+*.local

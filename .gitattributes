@@ -6,3 +6,7 @@
 *.jpg binary
 *.jpeg binary
 *.apk binary
+
+# Windows 批处理在检出时保留 CRLF，避免 CMD 解析多行块异常
+*.cmd text eol=crlf
+*.bat text eol=crlf
