@@ -207,6 +207,12 @@ sgs.tasks.xiaoqiao = {
         var check = options && options.checkCancelled ? options.checkCancelled : function () { };
         var progress = options && options.onProgress ? options.onProgress : function () { };
         check();
+        // 模拟器帧是 960×540，不能套用真机 2772×1280 的 ROI/坐标。
+        var probe = v.frame(true);
+        if (probe && probe.getWidth && probe.getWidth() === 960 && probe.getHeight && probe.getHeight() === 540) {
+            if (!sgs.tasks.xiaoqiaoEmu) throw new Error("缺少小乔模拟器实现 xiaoqiao-emu.js");
+            return sgs.tasks.xiaoqiaoEmu.run(options);
+        }
         progress("打开助手", "识别小乔头像与日常功能");
         this._openPanel();
         var btn = this._openDailyTab();

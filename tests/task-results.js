@@ -12,7 +12,7 @@ function test(name, body) {
     try { body(); passed++; console.log('ok - ' + name); }
     catch (error) { console.error('FAIL - ' + name); throw error; }
 }
-function load(id) {
+function load(id, additionalModules) {
     let now = 0;
     const clicks = [];
     const image = { recycle() {} };
@@ -44,9 +44,12 @@ function load(id) {
         sleep(ms) { assert(Number.isFinite(ms) && ms >= 0); now += Math.max(ms, 1); },
         images: { clip: () => image, findColor: () => null }
     });
-    vm.runInContext(fs.readFileSync(path.join(__dirname, '../src/tasks', id + '.js'), 'utf8'), context,
-        { filename: 'src/tasks/' + id + '.js' });
-    return { task: sgs.tasks[id], vision, clicks, context, now: () => now };
+    for (const moduleId of [id].concat(additionalModules || [])) {
+        vm.runInContext(fs.readFileSync(path.join(__dirname, '../src/tasks', moduleId + '.js'), 'utf8'), context,
+            { filename: 'src/tasks/' + moduleId + '.js' });
+    }
+    const taskName = id === 'xiaoqiao-emu' ? 'xiaoqiaoEmu' : id === 'mail-emu' ? 'mailEmu' : id;
+    return { task: sgs.tasks[taskName], vision, clicks, context, now: () => now };
 }
 function result(value, status) {
     assert(value && typeof value === 'object');
@@ -60,7 +63,7 @@ function pointCount(f, point) {
 const cancelled = new Error('test cancellation');
 function expectCancelled(run) { assert.throws(run, error => error === cancelled); }
 
-for (const id of ['mail', 'xiaoqiao', 'junqing', 'zhuxian']) {
+for (const id of ['mail', 'mail-emu', 'xiaoqiao', 'xiaoqiao-emu', 'junqing', 'zhuxian']) {
     test(id + ': initial options.checkCancelled prevents all clicks', () => {
         const f = load(id);
         expectCancelled(() => f.task.run({ checkCancelled() { throw cancelled; } }));
@@ -159,6 +162,139 @@ test('mail: cancellation after navigation prevents claim', () => {
     f.vision.waitImage = () => { ready = true; return {}; };
     expectCancelled(() => f.task.run({ checkCancelled() { if (ready) throw cancelled; } }));
     assert(!f.clicks.some(c => c[0] === 'image' && c[1] === f.task.CLAIM));
+});
+
+function mailEmu(mode, closeWorks = true, initialState = 'home') {
+    const f = load('mail-emu');
+    let state = initialState;
+    let claimClicks = 0;
+    let closeClicks = 0;
+    let diagnostics = 0;
+    f.context.sgs.debugShots = { save: () => { diagnostics++; return '/debug/mail-emu.png'; } };
+
+    f.vision.find = (template, threshold) => {
+        if (template === f.task.ENTRY && state === 'home') return { x: 74, y: 99 };
+        if (template === f.task.CLAIM && (state === 'mail' || state === 'reward')) return { x: 177, y: 448 };
+        if (template === f.task.CLOSE && state === 'mail') return { x: 904, y: 92 };
+        if (template === f.task.REWARD && state === 'reward' && mode === 'reward') return { x: 480, y: 105 };
+        if (template === f.task.CONTINUE && state === 'reward') return { x: 480, y: 499 };
+        if (template === f.task.HOME && state === 'home') return { x: 919, y: 502 };
+        return null;
+    };
+    f.vision.ocrRect = region => {
+        if (state === 'reward' && mode === 'reward-text' && region === f.task.REWARD_REGION) return '恭喜获得';
+        if (state === 'mail' && mode === 'empty' && region === f.task.EMPTY_REGIONS[0]) return '暂无可领取的附件';
+        return '';
+    };
+    f.vision.clickRect = p => {
+        f.clicks.push(['rect', p.x, p.y]);
+        if (p.x === 74 && p.y === 99 && state === 'home') state = 'mail';
+        if (p.x === 177 && p.y === 448) {
+            if (state === 'reward') throw new Error('claim clicked through reward overlay');
+            claimClicks++;
+            if (claimClicks === 1 && (mode === 'reward' || mode === 'reward-text')) state = 'reward';
+        }
+        if (p.x === 480 && p.y === 499 && state === 'reward') state = 'mail';
+        if (p.x === 904 && p.y === 92) {
+            closeClicks++;
+            if (closeWorks) state = 'home';
+        }
+    };
+    f.vision.clickPointAt = (x, y) => {
+        f.clicks.push(['point', x, y]);
+        if (state === 'reward') state = 'mail';
+    };
+    return {
+        f,
+        claimClicks: () => claimClicks,
+        closeClicks: () => closeClicks,
+        diagnostics: () => diagnostics,
+        state: () => state,
+    };
+}
+
+for (const mode of ['reward', 'reward-text']) {
+    test('mail-emu: ' + mode + ' closes reward, verifies home and returns success', () => {
+        const m = mailEmu(mode);
+        result(m.f.task.run(), 'success');
+        assert.strictEqual(m.claimClicks(), 2);
+        assert.strictEqual(m.closeClicks(), 1);
+        assert.strictEqual(m.state(), 'home');
+        assert.strictEqual(m.diagnostics(), 0);
+        assert(!m.f.clicks.some(c => c[0] === 'point'), 'recognized continue template should be used');
+    });
+}
+
+test('mail-emu: pre-existing reward overlay is closed before any claim click', () => {
+    const m = mailEmu('reward', true, 'reward');
+    result(m.f.task.run(), 'success');
+    assert.strictEqual(m.claimClicks(), 2);
+    assert.strictEqual(m.state(), 'home');
+});
+
+test('mail-emu: explicit empty OCR is skipped without a second claim', () => {
+    const m = mailEmu('empty');
+    result(m.f.task.run(), 'skipped');
+    assert.strictEqual(m.claimClicks(), 1);
+    assert.strictEqual(m.closeClicks(), 1);
+    assert.strictEqual(m.diagnostics(), 0);
+});
+
+test('mail-emu: clicking claim without reward or empty evidence is unconfirmed and diagnosed', () => {
+    const m = mailEmu('none');
+    result(m.f.task.run(), 'unconfirmed');
+    assert.strictEqual(m.claimClicks(), 2);
+    assert.strictEqual(m.closeClicks(), 1);
+    assert.strictEqual(m.diagnostics(), 1);
+});
+
+test('mail-emu: failed close cannot be reported as home or success', () => {
+    const m = mailEmu('empty', false);
+    assert.throws(() => m.f.task.run(), /未能确认关闭/);
+    assert.strictEqual(m.closeClicks(), 3);
+    assert.strictEqual(m.state(), 'mail');
+});
+
+test('mail-emu: missing entry never uses full-screen or fixed-point click', () => {
+    const f = load('mail-emu');
+    const queries = [];
+    f.vision.find = (template, threshold, region) => {
+        queries.push({ template, region });
+        return null;
+    };
+    assert.throws(() => f.task.run(), /未识别到邮件入口/);
+    assert.deepStrictEqual(f.clicks, []);
+    const entries = queries.filter(q => q.template === f.task.ENTRY);
+    assert.strictEqual(entries.length, 3);
+    assert(entries.every(q => JSON.stringify(q.region) === JSON.stringify(f.task.ENTRY_REGION)));
+});
+
+test('mail-emu: cancellation after claim match prevents the claim click', () => {
+    const m = mailEmu('reward');
+    const f = m.f;
+    let armed = false;
+    let matched = false;
+    const open = f.task._open;
+    const claim = f.task._claim;
+    f.task._open = () => { open.call(f.task); armed = true; };
+    f.task._claim = function () {
+        const p = claim.apply(this, arguments);
+        if (armed && p) matched = true;
+        return p;
+    };
+    expectCancelled(() => f.task.run({ checkCancelled() { if (matched) throw cancelled; } }));
+    assert.strictEqual(m.claimClicks(), 0);
+});
+
+test('mail-emu: 960 frame dispatches from original mail task', () => {
+    const f = load('mail', ['mail-emu']);
+    const frame = { getWidth: () => 960, getHeight: () => 540 };
+    f.vision.frame = () => frame;
+    let received = null;
+    f.context.sgs.tasks.mailEmu.run = options => { received = options; return { status: 'skipped' }; };
+    const options = { checkCancelled() {} };
+    assert.deepStrictEqual(f.task.run(options), { status: 'skipped' });
+    assert.strictEqual(received, options);
 });
 
 function xiaoqiao(mode, completionAfterReward) {
@@ -302,6 +438,118 @@ test('xiaoqiao: cancellation after 再次执行 confirmation recognition prevent
     expectCancelled(() => f.task.run({ checkCancelled() { if (confirmReady) throw cancelled; } }));
     assert.strictEqual(f.clicks.filter(c => c[0] === 'rect').length, 1);
     assert(!f.clicks.some(c => c[0] === 'tapRect'));
+});
+
+function xiaoqiaoEmu(initialState) {
+    const f = load('xiaoqiao-emu');
+    let state = initialState || 'done';
+    let panel = true;
+    let resultOpen = state === 'done';
+    let confirmClicks = 0;
+    const frame = { recycle() {}, getWidth: () => 960, getHeight: () => 540 };
+    f.vision.frame = () => frame;
+    f.task._openPanel = () => {};
+    f.task._openDailyTab = () => ({ x: 723, y: 371 });
+    f.task._home = () => !panel;
+    f.vision.ocrRect = region => {
+        if (region === f.task.TAB_REGION) return '日常功能';
+        if (region === f.task.AGAIN_REGION && state === 'again' && f.now() >= 48000) return '再次执行';
+        if (region === f.task.RESULT_TITLE_REGION && resultOpen) return '军团一键援助';
+        if (region === f.task.REWARD_REGION && state === 'reward') return '恭喜获得';
+        return '';
+    };
+    f.vision.find = template => {
+        if (template === f.task.DONE) return state === 'done' && resultOpen ? { x: 480, y: 469 } : null;
+        if (template === f.task.RESULT_CLOSE) return resultOpen ? { x: 758, y: 42 } : null;
+        if (template === f.task.PANEL_CLOSE) return panel ? { x: 808, y: 118 } : null;
+        if (template === f.task.HOME) return !panel ? { x: 920, y: 502 } : null;
+        return null;
+    };
+    f.vision.hasImage = () => panel;
+    f.vision.waitImage = template => template === f.task.CONFIRM && state === 'again'
+        ? { x: 565, y: 364 }
+        : null;
+    const clickRect = f.vision.clickRect;
+    f.vision.clickRect = p => {
+        clickRect(p);
+        if (p.x === 758 && p.y === 42) resultOpen = false;
+        if (p.x === 808 && p.y === 118) panel = false;
+        if (p.x === 565 && p.y === 364) {
+            confirmClicks++;
+            state = 'done';
+            resultOpen = true;
+        }
+    };
+    return Object.assign(f, {
+        confirmClicks: () => confirmClicks,
+        panelOpen: () => panel,
+        resultOpen: () => resultOpen,
+    });
+}
+
+test('xiaoqiao-emu: 960 frame dispatches to emulator implementation', () => {
+    const f = load('xiaoqiao', ['xiaoqiao-emu']);
+    const frame = { getWidth: () => 960, getHeight: () => 540 };
+    f.vision.frame = () => frame;
+    let received = null;
+    f.context.sgs.tasks.xiaoqiaoEmu.run = options => { received = options; return { status: 'skipped' }; };
+    const options = { marker: true };
+    assert.deepStrictEqual(f.task.run(options), { status: 'skipped' });
+    assert.strictEqual(received, options);
+    assert.deepStrictEqual(f.clicks, []);
+});
+
+test('xiaoqiao-emu: completion closes result and panel with recognized template clicks', () => {
+    const f = xiaoqiaoEmu('done');
+    const r = f.task.run();
+    result(r, 'success');
+    assert.strictEqual(f.resultOpen(), false);
+    assert.strictEqual(f.panelOpen(), false);
+    assert(f.clicks.some(c => c[0] === 'rect' && c[1] === 758 && c[2] === 42));
+    assert(f.clicks.some(c => c[0] === 'rect' && c[1] === 808 && c[2] === 118));
+});
+
+test('xiaoqiao-emu: 25 percent progress is not completion and idle path skips safely', () => {
+    const f = xiaoqiaoEmu('running');
+    const r = f.task.run();
+    result(r, 'skipped');
+    assert(f.now() >= 60000 && f.now() < 70000);
+    assert(!f.clicks.some(c => c[0] === 'rect' && c[1] === 758 && c[2] === 42));
+    assert.strictEqual(f.panelOpen(), false);
+});
+
+test('xiaoqiao-emu: 再次执行 confirmation is recognized before click', () => {
+    const f = xiaoqiaoEmu('again');
+    const r = f.task.run();
+    result(r, 'success');
+    assert.strictEqual(f.confirmClicks(), 1);
+    assert(f.now() >= 48000);
+});
+
+test('xiaoqiao-emu: cancellation after confirm recognition prevents spending click', () => {
+    const f = xiaoqiaoEmu('again');
+    let confirmReady = false;
+    const waitImage = f.vision.waitImage;
+    f.vision.waitImage = (...args) => {
+        const p = waitImage(...args);
+        if (p) confirmReady = true;
+        return p;
+    };
+    expectCancelled(() => f.task.run({ checkCancelled() { if (confirmReady) throw cancelled; } }));
+    assert.strictEqual(f.confirmClicks(), 0);
+});
+
+test('xiaoqiao-emu: missing entry never falls back to full-screen or fixed-point click', () => {
+    const f = load('xiaoqiao-emu');
+    const queries = [];
+    f.vision.find = (template, threshold, region) => {
+        queries.push({ template, region });
+        return null;
+    };
+    assert.throws(() => f.task.run(), /未识别到小乔模拟器入口/);
+    assert.deepStrictEqual(f.clicks, []);
+    assert(queries.length > 0);
+    assert(queries.every(q => JSON.stringify(q.region) === JSON.stringify(f.task.ENTRY_REGION)));
 });
 
 test('junqing: genuinely missing entry skips without challenge', () => {

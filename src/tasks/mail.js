@@ -72,6 +72,12 @@ sgs.tasks.mail = {
         var check = options && options.checkCancelled ? options.checkCancelled : function () { };
         var progress = options && options.onProgress ? options.onProgress : function () { };
         check();
+        // 模拟器帧是 960×540，不能套用真机 2772×1280 的 ROI/坐标。
+        var probe = v.frame(true);
+        if (probe && probe.getWidth && probe.getWidth() === 960 && probe.getHeight && probe.getHeight() === 540) {
+            if (!sgs.tasks.mailEmu) throw new Error("缺少邮件模拟器实现 mail-emu.js");
+            return sgs.tasks.mailEmu.run(options);
+        }
         progress("打开邮件", "寻找邮件入口并确认弹窗");
 
         // 1) 打开邮件弹窗

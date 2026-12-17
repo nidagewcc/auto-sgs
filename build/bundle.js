@@ -1101,6 +1101,12 @@ sgs.tasks.mail = {
         var check = options && options.checkCancelled ? options.checkCancelled : function () { };
         var progress = options && options.onProgress ? options.onProgress : function () { };
         check();
+        // 模拟器帧是 960×540，不能套用真机 2772×1280 的 ROI/坐标。
+        var probe = v.frame(true);
+        if (probe && probe.getWidth && probe.getWidth() === 960 && probe.getHeight && probe.getHeight() === 540) {
+            if (!sgs.tasks.mailEmu) throw new Error("缺少邮件模拟器实现 mail-emu.js");
+            return sgs.tasks.mailEmu.run(options);
+        }
         progress("打开邮件", "寻找邮件入口并确认弹窗");
 
         // 1) 打开邮件弹窗
@@ -1171,6 +1177,301 @@ sgs.tasks.mail = {
         if (rewardSeen) return { status: "success", message: "已识别领取奖励并返回主城" };
         if (emptySeen) return { status: "skipped", message: "已识别无可领取邮件，返回主城" };
         return { status: "unconfirmed", message: "已点击领取并返回主城，未确认奖励或空状态" };
+    }
+};
+
+
+// ===== src/tasks/mail-emu.js =====
+
+// tasks/mail-emu.js —— 邮件全部领取（雷电模拟器 960×540）
+// 由 mail.js 在检测到 960×540 横屏帧后派发；真机仍走原实现。
+// 只领取邮件，不使用“一键删除”或单封删除，也没有玉璧/充值路径。
+sgs = (typeof sgs === "undefined") ? {} : sgs;
+sgs.tasks = sgs.tasks || {};
+
+sgs.tasks.mailEmu = {
+    id: "mail-emu",
+    name: "邮件全部领取·模拟器960",
+
+    ENTRY: "mail-emu/entry.png",
+    ENTRY_REGION: [30, 55, 120, 145],
+    ENTRY_TH: 0.8,
+
+    CLAIM: "mail-emu/claim.png",
+    CLAIM_REGION: [70, 400, 280, 495],
+    CLAIM_TH: 0.8,
+
+    CLOSE: "mail-emu/close.png",
+    CLOSE_REGION: [855, 45, 950, 145],
+    CLOSE_TH: 0.8,
+
+    REWARD: "mail-emu/reward.png",
+    REWARD_REGION: [300, 45, 660, 160],
+    REWARD_TH: 0.8,
+    CONTINUE: "mail-emu/continue.png",
+    CONTINUE_REGION: [290, 450, 670, 530],
+    CONTINUE_TH: 0.8,
+    BLANK_TAP: [120, 250],
+
+    HOME: "mail-emu/home.png",
+    HOME_REGION: [840, 440, 960, 540],
+    HOME_TH: 0.8,
+
+    // 左右两块列表/详情区域都避开顶部资源条和底部操作按钮。
+    EMPTY_REGIONS: [[20, 110, 390, 425], [390, 110, 940, 425]],
+    EMPTY_PATTERNS: [/暂无邮件/, /没有可领取的附件/, /暂无可领取的附件/, /没有可领取的邮件/, /暂无可领取的邮件/, /无可领取/, /没有邮件啦~?/],
+
+    OPEN_WAIT_MS: 8000,
+    EVIDENCE_WAIT_MS: 5000,
+    EVIDENCE_POLL_MS: 500,
+    UI_WAIT_MS: 3000,
+    CLOSE_ATTEMPTS: 3,
+
+    _cancel: null,
+    _check: function () {
+        if (this._cancel) this._cancel();
+    },
+
+    _text: function (region, img) {
+        var v = sgs.vision;
+        try {
+            return String(v.ocrRect(region, img || v.frame(true)) || "").replace(/\s+/g, "");
+        } catch (e) {
+            sgs.log.w("邮件模拟器 OCR 失败：" + e);
+            return "";
+        }
+    },
+
+    _findEntry: function () {
+        return sgs.vision.find(this.ENTRY, this.ENTRY_TH, this.ENTRY_REGION, sgs.vision.frame(true));
+    },
+
+    _claim: function (img) {
+        var v = sgs.vision;
+        return v.find(this.CLAIM, this.CLAIM_TH, this.CLAIM_REGION, img || v.frame(true));
+    },
+
+    _findClose: function (img) {
+        var v = sgs.vision;
+        return v.find(this.CLOSE, this.CLOSE_TH, this.CLOSE_REGION, img || v.frame(true));
+    },
+
+    _home: function () {
+        var v = sgs.vision;
+        return !!v.find(this.HOME, this.HOME_TH, this.HOME_REGION, v.frame(true));
+    },
+
+    _waitClaim: function (timeoutMs) {
+        var started = new Date().getTime();
+        while (new Date().getTime() - started < timeoutMs) {
+            this._check();
+            var claim = this._claim();
+            if (claim) return claim;
+            sleep(600);
+        }
+        return null;
+    },
+
+    _open: function () {
+        // 已经停在邮件列表时不重复点主城入口。
+        if (this._claim()) return;
+        for (var attempt = 1; attempt <= 3; attempt++) {
+            this._check();
+            var entry = this._findEntry();
+            if (entry) {
+                this._check();
+                sgs.vision.clickRect(entry);
+                sgs.log.i("点击邮件模拟器入口（第 " + attempt + " 轮）");
+                var claim = this._waitClaim(this.OPEN_WAIT_MS);
+                if (claim) return claim;
+            } else {
+                sgs.log.w("第 " + attempt + " 次未识别到邮件入口");
+            }
+            if (attempt < 3) sleep(600);
+        }
+        throw new Error("未识别到邮件入口，或点击后未出现「全部领取」；未继续点击");
+    },
+
+    _rewardFromImage: function (img) {
+        var v = sgs.vision;
+        if (v.find(this.REWARD, this.REWARD_TH, this.REWARD_REGION, img)) return true;
+        var text = this._text(this.REWARD_REGION, img);
+        return text.indexOf("恭喜获得") >= 0 || text.indexOf("贡献获得") >= 0;
+    },
+
+    _readEvidence: function (img) {
+        img = img || sgs.vision.frame(true);
+        var reward = this._rewardFromImage(img);
+        var empty = false;
+        var raw = [];
+
+        // 模拟器尚未采到独立的“已领绿勾”真帧。不能用附件标消失或按钮仍在
+        // 反推全部领取成功，因此这里不伪造 claimed 证据。
+        if (!reward) {
+            for (var i = 0; i < this.EMPTY_REGIONS.length && !empty; i++) {
+                var text = this._text(this.EMPTY_REGIONS[i], img);
+                raw.push(text);
+                for (var j = 0; j < this.EMPTY_PATTERNS.length; j++) {
+                    if (this.EMPTY_PATTERNS[j].test(text)) {
+                        empty = true;
+                        break;
+                    }
+                }
+            }
+        }
+        return { reward: reward, claimed: false, empty: empty, raw: raw };
+    },
+
+    _waitClaimEvidence: function () {
+        var deadline = new Date().getTime() + this.EVIDENCE_WAIT_MS;
+        var result = { reward: false, claimed: false, empty: false, raw: [] };
+        while (true) {
+            this._check();
+            var current = this._readEvidence(sgs.vision.frame(true));
+            result.raw = result.raw.concat(current.raw);
+            if (current.reward) result.reward = true;
+            if (current.empty) result.empty = true;
+            if (current.reward || current.claimed || current.empty) return result;
+            if (new Date().getTime() >= deadline) return result;
+            sleep(this.EVIDENCE_POLL_MS);
+        }
+    },
+
+    _saveClaimDiagnostic: function (raw) {
+        try {
+            var p = sgs.debugShots.save(sgs.vision.frame(true), "mail_claim_unconfirmed");
+            sgs.log.w("[mail-emu] 领取证据不足，已保存调试图 " + p + " OCR=" + JSON.stringify(raw));
+        } catch (e) {
+            sgs.log.w("[mail-emu] 领取证据不足，调试图保存失败 " + e);
+        }
+    },
+
+    _rewardVisible: function () {
+        return this._rewardFromImage(sgs.vision.frame(true));
+    },
+
+    _closeReward: function () {
+        var v = sgs.vision;
+        for (var attempt = 1; attempt <= 3; attempt++) {
+            this._check();
+            var img = v.frame(true);
+            if (!this._rewardFromImage(img)) return;
+
+            var cont = v.find(this.CONTINUE, this.CONTINUE_TH, this.CONTINUE_REGION, img);
+            this._check();
+            if (cont) {
+                v.clickRect(cont);
+            } else if (this._text(this.CONTINUE_REGION, img).indexOf("继续") >= 0) {
+                // OCR 已明确看到“点击任意位置继续”，只点该提示区域。
+                v.tapRect(this.CONTINUE_REGION);
+            } else {
+                // 奖励标题已由模板/OCR 确认；使用素材说明中的左侧空白遮罩，
+                // 不在未知页面使用这个固定点。
+                v.clickPointAt(this.BLANK_TAP[0], this.BLANK_TAP[1]);
+            }
+
+            var deadline = new Date().getTime() + this.UI_WAIT_MS;
+            while (new Date().getTime() < deadline) {
+                sleep(600);
+                this._check();
+                if (!this._rewardVisible()) {
+                    sgs.log.i("邮件奖励浮层已关闭");
+                    return;
+                }
+            }
+            sgs.log.w("第 " + attempt + " 次点击后奖励浮层仍在");
+        }
+        if (this._rewardVisible()) throw new Error("邮件奖励浮层未能确认关闭，停止后续操作");
+    },
+
+    _closePanel: function () {
+        for (var attempt = 1; attempt <= this.CLOSE_ATTEMPTS; attempt++) {
+            this._check();
+            // 领取按钮和 X 在奖励遮罩下仍可能匹配；先关掉奖励，禁止隔层点击。
+            if (this._rewardVisible()) {
+                this._closeReward();
+                continue;
+            }
+            // 主城 + 领取按钮消失才视为关闭；单独“close 找不到”不能当证据。
+            if (this._home() && !this._claim()) {
+                sgs.log.i("邮件弹窗已关闭并确认回到主城");
+                return;
+            }
+
+            var close = this._findClose();
+            if (close) {
+                this._check();
+                sgs.vision.clickRect(close);
+                sgs.log.i("点击邮件关闭 X（第 " + attempt + " 轮）");
+            } else {
+                sgs.log.w("第 " + attempt + " 次未识别到邮件关闭 X");
+            }
+
+            var deadline = new Date().getTime() + this.UI_WAIT_MS;
+            while (new Date().getTime() < deadline) {
+                sleep(500);
+                this._check();
+                if (this._home() && !this._claim()) {
+                    sgs.log.i("邮件弹窗已关闭并确认回到主城");
+                    return;
+                }
+            }
+        }
+
+        var stillOpen = !!this._claim();
+        var home = this._home();
+        if (stillOpen) throw new Error("邮件弹窗仍可识别到「全部领取」，未能确认关闭");
+        if (!home) throw new Error("关闭邮件后未确认回到主城，停止后续任务");
+    },
+
+    run: function (options) {
+        var check = options && options.checkCancelled ? options.checkCancelled : function () { };
+        var progress = options && options.onProgress ? options.onProgress : function () { };
+        this._cancel = check;
+        this._check();
+
+        progress("打开邮件", "识别左上信封与「全部领取」按钮");
+        // 若上一轮停在奖励浮层，先恢复到邮件列表；不能隔着遮罩点领取。
+        if (this._rewardVisible()) this._closeReward();
+        this._open();
+
+        progress("领取邮件", "点击全部领取，核对奖励或明确空态");
+        var rewardSeen = false;
+        var emptySeen = false;
+        var evidenceRaw = [];
+
+        for (var ci = 1; ci <= 2; ci++) {
+            this._check();
+            if (this._rewardVisible()) this._closeReward();
+            var claim = this._claim();
+            if (!claim) {
+                if (ci === 1) throw new Error("未识别到「全部领取」按钮，领取结果未知");
+                sgs.log.w("第 2 轮未检测到全部领取按钮，停止重试");
+                break;
+            }
+            this._check();
+            sgs.vision.clickRect(claim);
+            sgs.log.i("点击「全部领取」（第 " + ci + " 轮）");
+
+            var evidence = this._waitClaimEvidence();
+            rewardSeen = rewardSeen || evidence.reward;
+            emptySeen = emptySeen || evidence.empty;
+            evidenceRaw = evidenceRaw.concat(evidence.raw);
+
+            if (evidence.reward) this._closeReward();
+            // 明确空态无需再点一次；无证据时允许第二轮捕捉延迟/多段奖励。
+            if (evidence.empty) break;
+            if (ci < 2) sleep(600);
+        }
+
+        if (!rewardSeen && !emptySeen) this._saveClaimDiagnostic(evidenceRaw);
+
+        progress("返回主城", "关闭邮件窗口并复检主城锚点");
+        this._closePanel();
+
+        if (rewardSeen) return { status: "success", message: "已识别领取奖励、关闭邮件并返回主城" };
+        if (emptySeen) return { status: "skipped", message: "已识别无可领取邮件，关闭窗口并返回主城" };
+        return { status: "unconfirmed", message: "已点击领取并返回主城，但未确认奖励或空状态" };
     }
 };
 
@@ -1386,6 +1687,12 @@ sgs.tasks.xiaoqiao = {
         var check = options && options.checkCancelled ? options.checkCancelled : function () { };
         var progress = options && options.onProgress ? options.onProgress : function () { };
         check();
+        // 模拟器帧是 960×540，不能套用真机 2772×1280 的 ROI/坐标。
+        var probe = v.frame(true);
+        if (probe && probe.getWidth && probe.getWidth() === 960 && probe.getHeight && probe.getHeight() === 540) {
+            if (!sgs.tasks.xiaoqiaoEmu) throw new Error("缺少小乔模拟器实现 xiaoqiao-emu.js");
+            return sgs.tasks.xiaoqiaoEmu.run(options);
+        }
         progress("打开助手", "识别小乔头像与日常功能");
         this._openPanel();
         var btn = this._openDailyTab();
@@ -1465,6 +1772,307 @@ sgs.tasks.diag = {
             var p = images.findColor(c, "#3CC83C", { threshold: 80 });
             sgs.log.i("[diag] 绿色命中 " + (p ? p.x + "," + p.y : "null"));
         } catch (e2) { sgs.log.e("[diag] findColor 异常 " + e2); }
+    }
+};
+
+
+// ===== src/tasks/xiaoqiao-emu.js =====
+
+// tasks/xiaoqiao-emu.js —— 小乔助手·日常功能（雷电模拟器 960×540）
+// 由 xiaoqiao.js 在检测到 960×540 横屏帧后派发；真机仍走原实现。
+// 开启可能消耗元宝购买体力/精力丹，属于已授权消耗；没有玉璧/充值路径。
+sgs = (typeof sgs === "undefined") ? {} : sgs;
+sgs.tasks = sgs.tasks || {};
+
+sgs.tasks.xiaoqiaoEmu = {
+    id: "xiaoqiao-emu",
+    name: "小乔助手·模拟器960",
+
+    ENTRY: "xiaoqiao-emu/entry.png",
+    // 只在右侧边带找入口，不做全屏兜底，避免点到主城武将。
+    ENTRY_REGION: [885, 150, 960, 270],
+    ENTRY_TH: 0.85,
+
+    TAB_REGION: [670, 165, 770, 225],
+    TAB_CHECK: "日常",
+    KAIQI: "xiaoqiao-emu/kaiqi.png",
+    KAIQI_REGION: [670, 320, 780, 425],
+    KAIQI_TH: 0.8,
+
+    // 只匹配“执行完成”文字，不能把 25% 进度条当成完成。
+    DONE: "xiaoqiao-emu/done.png",
+    DONE_REGION: [300, 440, 680, 500],
+    DONE_TH: 0.85,
+
+    CONFIRM: "xiaoqiao-emu/confirm.png",
+    CONFIRM_REGION: [490, 330, 640, 398],
+    CONFIRM_TH: 0.85,
+    AGAIN_REGION: [300, 205, 660, 320],
+
+    RESULT_CLOSE: "xiaoqiao-emu/result-close.png",
+    RESULT_CLOSE_REGION: [720, 5, 795, 80],
+    RESULT_CLOSE_TH: 0.85,
+    PANEL_CLOSE: "xiaoqiao-emu/panel-close.png",
+    PANEL_CLOSE_REGION: [770, 80, 845, 155],
+    PANEL_CLOSE_TH: 0.85,
+    HOME: "xiaoqiao-emu/home.png",
+    HOME_REGION: [850, 445, 960, 540],
+    HOME_TH: 0.8,
+
+    RESULT_TITLE_REGION: [280, 35, 680, 125],
+    RESULT_TITLES: ["军团一键援助", "挑战竞技场", "执行结果", "日常结果"],
+    REWARD_REGION: [280, 35, 680, 130],
+    BLANK_TAP: [120, 250],
+
+    POLL_MS: 8000,
+    IDLE_WAIT_MS: 60000,
+    RUN_TIMEOUT: 420000,
+    UI_WAIT_MS: 3000,
+    PANEL_WAIT_MS: 8000,
+
+    _cancel: null,
+    _check: function () {
+        if (this._cancel) this._cancel();
+    },
+
+    _text: function (region) {
+        var v = sgs.vision;
+        try {
+            return String(v.ocrRect(region, v.frame(true)) || "").replace(/\s+/g, "");
+        } catch (e) {
+            sgs.log.w("小乔模拟器 OCR 失败：" + e);
+            return "";
+        }
+    },
+
+    _findAvatar: function () {
+        var v = sgs.vision;
+        var img = v.frame(true);
+        var p = v.find(this.ENTRY, this.ENTRY_TH, this.ENTRY_REGION, img);
+        if (p) sgs.log.i("小乔模拟器入口命中，中心 " + p.x + "," + p.y);
+        return p;
+    },
+
+    _panelOpenExplicit: function () {
+        return this._text(this.TAB_REGION).indexOf(this.TAB_CHECK) >= 0;
+    },
+
+    _waitPanel: function (timeoutMs) {
+        var started = new Date().getTime();
+        while (new Date().getTime() - started < timeoutMs) {
+            this._check();
+            if (this._panelOpenExplicit()) return true;
+            sleep(600);
+        }
+        return false;
+    },
+
+    _openPanel: function () {
+        if (this._panelOpenExplicit()) return;
+        var started = new Date().getTime();
+        var avatar = null;
+        while (!avatar && new Date().getTime() - started < this.PANEL_WAIT_MS) {
+            this._check();
+            avatar = this._findAvatar();
+            if (!avatar) sleep(700);
+        }
+        if (!avatar) throw new Error("未识别到小乔模拟器入口，未点击");
+        this._check();
+        sgs.vision.clickRect(avatar);
+        if (!this._waitPanel(this.PANEL_WAIT_MS)) throw new Error("点击小乔入口后未确认助手面板");
+    },
+
+    _openDailyTab: function () {
+        var v = sgs.vision;
+        for (var attempt = 1; attempt <= 3; attempt++) {
+            this._check();
+            if (!this._panelOpenExplicit()) throw new Error("找不到“日常功能”Tab，停止点击");
+            // OCR 已确认当前区域就是日常功能 Tab；这里只点击该已识别区域的中心。
+            v.tapRect(this.TAB_REGION);
+            var btn = v.waitImage(this.KAIQI, this.PANEL_WAIT_MS, this.KAIQI_REGION, this.KAIQI_TH);
+            if (btn) return btn;
+            sgs.log.w("第 " + attempt + " 次未识别到小乔“开启”按钮");
+        }
+        throw new Error("连续 3 次未出现小乔“开启”按钮");
+    },
+
+    _done: function () {
+        return !!sgs.vision.find(this.DONE, this.DONE_TH, this.DONE_REGION, sgs.vision.frame(true));
+    },
+
+    _findReward: function () {
+        var text = this._text(this.REWARD_REGION);
+        return text.indexOf("恭喜获得") >= 0 || text.indexOf("贡献获得") >= 0;
+    },
+
+    _resultDialogOpen: function () {
+        var text = this._text(this.RESULT_TITLE_REGION);
+        for (var i = 0; i < this.RESULT_TITLES.length; i++) {
+            if (text.indexOf(this.RESULT_TITLES[i]) >= 0) return this.RESULT_TITLES[i];
+        }
+        return "";
+    },
+
+    _panelOpen: function () {
+        return sgs.vision.hasImage(this.KAIQI, this.KAIQI_REGION, this.KAIQI_TH);
+    },
+
+    _home: function () {
+        return !!sgs.vision.find(this.HOME, this.HOME_TH, this.HOME_REGION, sgs.vision.frame(true));
+    },
+
+    _tapResultClose: function () {
+        var p = sgs.vision.find(this.RESULT_CLOSE, this.RESULT_CLOSE_TH,
+            this.RESULT_CLOSE_REGION, sgs.vision.frame(true));
+        if (!p) return false;
+        this._check();
+        sgs.vision.clickRect(p);
+        return true;
+    },
+
+    _tapPanelClose: function () {
+        var p = sgs.vision.find(this.PANEL_CLOSE, this.PANEL_CLOSE_TH,
+            this.PANEL_CLOSE_REGION, sgs.vision.frame(true));
+        if (!p) return false;
+        this._check();
+        sgs.vision.clickRect(p);
+        return true;
+    },
+
+    _waitResultGone: function () {
+        var started = new Date().getTime();
+        while (new Date().getTime() - started < this.UI_WAIT_MS) {
+            this._check();
+            sleep(600);
+            if (!this._done() && !this._resultDialogOpen()) return true;
+        }
+        return !this._done() && !this._resultDialogOpen();
+    },
+
+    _closeResult: function () {
+        var v = sgs.vision;
+        var completionSeen = false;
+        sleep(800);
+
+        // 未采集到奖励弹窗真帧：只有 OCR 明确命中奖励标题后才允许点空白。
+        for (var r = 0; r < 3 && this._findReward(); r++) {
+            this._check();
+            v.clickPointAt(this.BLANK_TAP[0], this.BLANK_TAP[1]);
+            var rewardStarted = new Date().getTime();
+            while (new Date().getTime() - rewardStarted < this.UI_WAIT_MS && this._findReward()) {
+                this._check();
+                sleep(600);
+            }
+        }
+        if (this._findReward()) {
+            for (var rx = 0; rx < 3 && this._findReward(); rx++) {
+                if (!this._tapResultClose()) break;
+                var rewardCloseStarted = new Date().getTime();
+                while (new Date().getTime() - rewardCloseStarted < this.UI_WAIT_MS && this._findReward()) {
+                    this._check();
+                    sleep(600);
+                }
+            }
+            if (this._findReward()) throw new Error("小乔奖励弹窗未能关闭");
+        }
+
+        for (var c = 0; c < 3; c++) {
+            var done = this._done();
+            var dialog = this._resultDialogOpen();
+            if (!done && !dialog) break;
+            if (done) completionSeen = true;
+            sgs.log.i(dialog ? "关闭小乔结果弹窗：" + dialog : "关闭小乔执行完成窗");
+            if (!this._tapResultClose()) {
+                sleep(700);
+                continue;
+            }
+            this._waitResultGone();
+        }
+        if (this._done() || this._resultDialogOpen()) {
+            throw new Error("小乔结果弹窗或执行完成条未能确认关闭");
+        }
+
+        for (var p = 0; p < 3; p++) {
+            this._check();
+            var panel = this._panelOpen();
+            if (!panel && this._home()) {
+                sgs.log.i("小乔模拟器已确认回到主城");
+                return completionSeen;
+            }
+            if (panel) {
+                if (!this._tapPanelClose()) {
+                    sleep(700);
+                    continue;
+                }
+                var panelStarted = new Date().getTime();
+                while (new Date().getTime() - panelStarted < this.UI_WAIT_MS && this._panelOpen()) {
+                    this._check();
+                    sleep(600);
+                }
+            } else {
+                sleep(700);
+            }
+        }
+        if (this._panelOpen()) throw new Error("小乔助手面板未能关闭");
+        if (!this._home()) throw new Error("关闭小乔后未确认回到主城");
+        return completionSeen;
+    },
+
+    run: function (options) {
+        var v = sgs.vision;
+        var check = options && options.checkCancelled ? options.checkCancelled : function () { };
+        var progress = options && options.onProgress ? options.onProgress : function () { };
+        this._cancel = check;
+        check();
+
+        progress("打开助手", "识别右侧小乔入口与日常功能 Tab");
+        this._openPanel();
+        var btn = this._openDailyTab();
+        check();
+        v.clickRect(btn);
+        sgs.log.i("已点击小乔模拟器“开启”，等待执行结果");
+
+        progress("等待完成", "等待“执行完成”或奖励/再次执行确认");
+        var startedAt = new Date().getTime();
+        var deadline = startedAt + this.RUN_TIMEOUT;
+        var idleDeadline = startedAt + this.IDLE_WAIT_MS;
+        var againConfirmed = false;
+
+        while (new Date().getTime() < deadline) {
+            check();
+            if (this._findReward()) {
+                progress("核对结果", "识别到奖励弹窗，关闭并核对回城");
+                var rewardClosed = this._closeResult();
+                return {
+                    status: rewardClosed ? "success" : "unconfirmed",
+                    message: rewardClosed ? "已确认执行完成并返回主城" : "已关闭奖励弹窗，但完成状态未确认"
+                };
+            }
+            if (this._done()) {
+                progress("关闭结果", "已识别“执行完成”，关闭结果窗和助手面板");
+                var closed = this._closeResult();
+                if (!closed) return { status: "unconfirmed", message: "已见执行完成，但关闭或回城状态未确认" };
+                return { status: "success", message: "已识别执行完成并返回主城" };
+            }
+            if (!againConfirmed && this._text(this.AGAIN_REGION).indexOf("再次执行") >= 0) {
+                var confirm = v.waitImage(this.CONFIRM, this.PANEL_WAIT_MS, this.CONFIRM_REGION, this.CONFIRM_TH);
+                if (!confirm) throw new Error("“再次执行”弹窗未识别到确认按钮");
+                check();
+                v.clickRect(confirm);
+                againConfirmed = true;
+                deadline = new Date().getTime() + this.RUN_TIMEOUT;
+                sgs.log.i("已确认小乔“再次执行”，重新计时");
+            }
+            if (!againConfirmed && new Date().getTime() >= idleDeadline) {
+                sgs.log.i("小乔模拟器 60 秒无执行信号，按无任务跳过");
+                this._closeResult();
+                return { status: "skipped", message: "开启后 60 秒无执行信号，按今日无新任务跳过" };
+            }
+            var remain = deadline - new Date().getTime();
+            if (!againConfirmed) remain = Math.min(remain, idleDeadline - new Date().getTime());
+            sleep(Math.min(this.POLL_MS, remain > 0 ? remain : 1));
+        }
+        throw new Error("小乔模拟器未识别到执行完成信号");
     }
 };
 
