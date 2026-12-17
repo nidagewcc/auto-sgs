@@ -206,6 +206,33 @@ button { color: inherit; }
 .step-preview-list small { color: #6f8993; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .step-preview-list em { margin-left: auto; color: #d4a061; font-size: 11px; font-style: normal; }
 .step-preview-list button.missing i { background: #3b2c20; color: #e0ad72; }
+.flow-list-section { margin-top: -2px; }
+.flow-step-row { overflow: hidden; border: 1px solid #22353d; border-radius: 8px; background: #101c22; }
+.flow-step-row + .flow-step-row { margin-top: 5px; }
+.flow-step-row:hover { border-color: #34534b; }
+.flow-step-row.expanded { border-color: #3b6659; background: #13231f; }
+.flow-step-row.missing { border-color: #4a3828; }
+.flow-step-main {
+  display: flex; align-items: center; gap: 9px; width: 100%; padding: 8px 7px;
+  border: 0; background: transparent; color: inherit; text-align: left; cursor: pointer;
+}
+.flow-step-main > span { display: flex; flex: 1; flex-direction: column; gap: 3px; min-width: 0; }
+.flow-step-main strong { font-size: 13px; font-weight: 550; }
+.flow-step-main small { color: #78919b; font-size: 12px; line-height: 1.45; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.flow-step-main em { flex: none; margin-left: auto; color: #d4a061; font-size: 11px; font-style: normal; }
+.flow-step-main em.flow-step-chevron { color: #65827b; }
+.flow-step-properties {
+  display: flex; flex-direction: column; gap: 11px; padding: 11px 10px 12px;
+  border-top: 1px solid #28423a; background: rgba(9, 18, 22, .28);
+}
+.flow-step-order { display: grid; grid-template-columns: 1fr 1fr .8fr; gap: 6px; }
+.flow-step-order .ant-btn { padding: 0 6px; font-size: 12px; }
+.flow-step-number-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; }
+.flow-step-hint { margin: -2px 0 0; color: #718b85; font-size: 11px; line-height: 1.65; }
+.flow-list-add { display: flex; flex-direction: column; gap: 9px; margin-top: 12px; padding-top: 13px; border-top: 1px solid #23363e; }
+.flow-list-add-buttons { display: grid; grid-template-columns: 1.25fr .85fr; gap: 7px; }
+.flow-list-add-buttons .ant-btn { padding-inline: 6px; font-size: 12px; }
+.flow-list-add > small { color: #607a84; font-size: 11px; line-height: 1.5; }
 .consumes-summary { border-top: 1px solid #20313a; padding-top: 13px; }
 .consumes-summary > span { display: block; margin-bottom: 8px; color: #8fa4ad; font-size: 13px; }
 .consumes-summary .ant-tag { margin: 0 4px 5px 0; font-size: 11px; }

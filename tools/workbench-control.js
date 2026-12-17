@@ -12,7 +12,11 @@ function fail(message) { const error = new Error(message); error.control = true;
 function parseJsonLines(text) {
   return String(text || '').split(/\r?\n/).filter(line => /^\s*\{/.test(line)).map(line => JSON.parse(line));
 }
-function lastJson(text) { const values = parseJsonLines(text); if (!values.length) fail('桥接命令没有返回 JSON'); return values[values.length - 1]; }
+function bridgeError(stderr) {
+  const lines = String(stderr || '').split(/\r?\n/).map(line => line.trim()).filter(line => line.startsWith('bridge:'));
+  return lines.length ? lines[lines.length - 1].replace(/^bridge:\s*/, '').slice(0, 500) : '';
+}
+function lastJson(text, stderr) { const values = parseJsonLines(text); if (!values.length) fail(bridgeError(stderr) || '桥接命令没有返回 JSON'); return values[values.length - 1]; }
 function loadConfig(base = ROOT) {
   const dir = path.join(base, '_bridge');
   fs.mkdirSync(dir, { recursive: true });
@@ -39,7 +43,8 @@ function executeBridge(args, options = {}) {
 }
 function checked(result, action) {
   if (!result || result.code !== 0) {
-    const error = new Error(action + '失败' + (result && result.timedOut ? '（超时，未自动重发）' : ''));
+    const detail = result ? bridgeError(result.stderr) : '';
+    const error = new Error(action + '失败' + (result && result.timedOut ? '（超时，未自动重发）' : '') + (detail ? '：' + detail : ''));
     error.logs = result || null; throw error;
   }
   return result;
@@ -66,9 +71,31 @@ function readPulledFrames(directory) {
   return { manifest, frames };
 }
 async function dispatch(body, execute, base) {
-  const actions = ['device-status', 'capture-start', 'capture-stop', 'deploy', 'recipe-check', 'recipe-run', 'recipe-stop'];
+  const actions = ['device-status', 'capture-start', 'capture-stop', 'deploy', 'recipe-check', 'recipe-run', 'recipe-stop', 'input-tap', 'input-swipe'];
   if (!body || !actions.includes(body.action)) fail('不支持的控制台动作');
   const serial = serialOf(body);
+  if (body.action === 'input-tap' || body.action === 'input-swipe') {
+    const inputModule = require('./bridge-input');
+    try { inputModule.assertEmulatorSerial(serial); } catch (error) { fail(error.message); }
+    function number(value, name, min, max) {
+      try { return inputModule.integer(value, name, min, max); }
+      catch (error) { fail(error.message); }
+    }
+    const tap = body.action === 'input-tap';
+    const args = ['input', tap ? 'tap' : 'swipe', '--serial', serial];
+    if (tap) {
+      args.push('--x', String(number(body.x, 'x', 0, 10000)), '--y', String(number(body.y, 'y', 0, 10000)));
+    } else {
+      args.push(
+        '--x1', String(number(body.x1, 'x1', 0, 10000)), '--y1', String(number(body.y1, 'y1', 0, 10000)),
+        '--x2', String(number(body.x2, 'x2', 0, 10000)), '--y2', String(number(body.y2, 'y2', 0, 10000)),
+        '--duration', String(number(body.durationMs === undefined ? 300 : body.durationMs, 'durationMs', 50, 5000)),
+      );
+    }
+    const result = await execute(args);
+    checked(result, tap ? '发送点击' : '发送滑动');
+    return { ok: true, input: lastJson(result.stdout, result.stderr), logs: result };
+  }
   if (body.action === 'device-status') {
     const instances = await execute(['instances']);
     const recipe = await execute(['recipe', 'status', '--serial', serial]);
@@ -106,7 +133,7 @@ async function dispatch(body, execute, base) {
   if (command !== 'stop') args.push('--scene', sceneOf(body));
   const result = await execute(args);
   if (command === 'stop') checked(result, '停止配方');
-  const output = lastJson(result.stdout);
+  const output = lastJson(result.stdout, result.stderr);
   return { ok: result.code === 0 && output.result !== 'error', result: output, logs: result };
 }
 function createControlServer(options = {}) {

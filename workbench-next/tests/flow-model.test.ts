@@ -5,6 +5,7 @@ import {
   defaultPositions,
   flowUnits,
   makeStep,
+  moveFlowUnit,
   nodeId,
   reorderedIds,
   reorderSteps,
@@ -45,6 +46,19 @@ describe('flow model', () => {
     const steps = [makeStep('waitMs', 'a'), makeStep('waitMs', 'b'), makeStep('waitMs', 'c')];
     const next = reorderSteps(steps, nodeId(steps[0].id), nodeId(steps[2].id));
     expect(next.map((step) => step.id)).toEqual(['a', 'c', 'b']);
+  });
+
+  it('moves a visual action as one unit without splitting wait/tap', () => {
+    const wait = makeStep('waitImage', 'w');
+    const tap = makeStep('tapImage', 't');
+    const pause = makeStep('waitMs', 'p');
+    wait.type === 'waitImage' && (wait.ref = 'mail');
+    tap.type === 'tap' && (tap.target.ref = 'mail');
+    const steps = [wait, tap, pause];
+    const units = flowUnits(steps);
+    expect(moveFlowUnit(steps, units, 0, 1).map((step) => step.id)).toEqual(['p', 'w', 't']);
+    expect(moveFlowUnit(steps, units, 1, 1).map((step) => step.id)).toEqual(['w', 't', 'p']);
+    expect(moveFlowUnit(steps, units, 0, -1).map((step) => step.id)).toEqual(['w', 't', 'p']);
   });
 
   it('builds deterministic compact positions', () => {

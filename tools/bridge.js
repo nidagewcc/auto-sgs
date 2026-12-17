@@ -114,6 +114,35 @@ try {
     else { const e = new Error('recipe 支持 check/run --scene <id>、stop、status、result --run <rid>'); e.code = 2; throw e; }
     console.log(JSON.stringify(output));
     if (output.result === 'error') process.exitCode = 4;
+  } else if (command === 'input') {
+    const action = args.shift();
+    const allowed = action === 'tap'
+      ? ['--serial', '--x', '--y']
+      : action === 'swipe' ? ['--serial', '--x1', '--y1', '--x2', '--y2', '--duration'] : [];
+    if (!allowed.length) throw new Error('input 支持 tap 或 swipe');
+    const options = {};
+    while (args.length) {
+      const key = args.shift();
+      if (!allowed.includes(key) || !args.length || options[key]) { const e = new Error('输入参数错误'); e.code = 2; throw e; }
+      options[key] = args.shift();
+    }
+    const serial = options['--serial'];
+    const id = idFor(serial);
+    require('./bridge-input').assertEmulatorSerial(serial);
+    const localLock = require('./bridge-local-lock');
+    const lockDir = localLock.ensureInstance(BASE, id);
+    const handle = localLock.acquire(path.join(lockDir, 'input.lockd'), { action: 'input:' + action });
+    try {
+      const input = require('./bridge-input').create(adb, serial, { frame });
+      const output = action === 'tap'
+        ? input.tap({ x: options['--x'], y: options['--y'] })
+        : input.swipe({
+          x1: options['--x1'], y1: options['--y1'],
+          x2: options['--x2'], y2: options['--y2'],
+          durationMs: options['--duration'],
+        });
+      console.log(JSON.stringify(output));
+    } finally { localLock.release(handle); }
   } else if (command === 'lock') {
     const action = args.shift(), options = {};
     while (args.length) {
@@ -123,9 +152,9 @@ try {
       options[key] = args.shift();
     }
     let id; try { id = idFor(options['--serial']); } catch (e) { e.code = 2; throw e; }
-    if (!['status', 'release'].includes(action) || (options['--lock'] && !['capture', 'deploy', 'recipe'].includes(options['--lock'])) || (action === 'release' && !options['--lock']) || (action === 'status' && options['--force'])) { const e = new Error('lock status|release --serial <serial> [--lock capture|deploy|recipe] [--force]'); e.code = 2; throw e; }
+    if (!['status', 'release'].includes(action) || (options['--lock'] && !['capture', 'deploy', 'recipe', 'input'].includes(options['--lock'])) || (action === 'release' && !options['--lock']) || (action === 'status' && options['--force'])) { const e = new Error('lock status|release --serial <serial> [--lock capture|deploy|recipe|input] [--force]'); e.code = 2; throw e; }
     const localLock = require('./bridge-local-lock');
-    const names = options['--lock'] ? [options['--lock']] : ['capture', 'deploy', 'recipe'];
+    const names = options['--lock'] ? [options['--lock']] : ['capture', 'deploy', 'recipe', 'input'];
     if (action === 'release') console.error('清锁前必须停止所有 bridge 命令，清锁期间不得启动新命令');
     for (const name of names) {
       const lockDir = path.join(BASE, '_bridge', id, name + '.lockd');

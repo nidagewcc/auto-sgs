@@ -107,6 +107,25 @@ export function flowUnits(steps: RecipeStep[], combinePairs = true): FlowUnit[] 
   return units;
 }
 
+export function moveFlowUnit(
+  steps: RecipeStep[],
+  units: FlowUnit[],
+  unitIndex: number,
+  direction: -1 | 1,
+): RecipeStep[] {
+  const unit = units[unitIndex];
+  const targetUnit = units[unitIndex + direction];
+  if (!unit || !targetUnit) return steps.slice();
+  const currentIds = new Set(unit.steps.map((step) => step.id));
+  const remaining = steps.filter((step) => !currentIds.has(step.id));
+  const targetFirst = remaining.findIndex((step) => step.id === targetUnit.steps[0].id);
+  if (targetFirst < 0) return steps.slice();
+  const insertAt = direction < 0 ? targetFirst : targetFirst + targetUnit.steps.length;
+  const next = remaining.slice();
+  next.splice(insertAt, 0, ...unit.steps);
+  return next;
+}
+
 export function defaultPositions(steps: RecipeStep[], combinePairs = true): Record<string, { x: number; y: number }> {
   const units = flowUnits(steps, combinePairs);
   const positions: Record<string, { x: number; y: number }> = {

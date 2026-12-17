@@ -21,6 +21,7 @@ import {
   START,
   defaultPositions,
   flowUnits,
+  moveFlowUnit,
   nodeId,
   profileFrame,
   reorderedIds,
@@ -317,15 +318,8 @@ function FlowWorkspace() {
 
   const moveUnit = (unit: FlowUnit, direction: -1 | 1) => {
     const unitIndex = units.indexOf(unit);
-    const targetUnit = units[unitIndex + direction];
-    if (!targetUnit) return;
-    const currentIds = new Set(unit.steps.map((step) => step.id));
-    const remaining = scene.steps.filter((step) => !currentIds.has(step.id));
-    const targetFirst = remaining.findIndex((step) => step.id === targetUnit.steps[0].id);
-    const insertAt = direction < 0 ? targetFirst : targetFirst + targetUnit.steps.length;
-    const next = remaining.slice();
-    next.splice(insertAt, 0, ...unit.steps);
-    commitSteps(next);
+    if (unitIndex < 0) return;
+    commitSteps(moveFlowUnit(scene.steps, units, unitIndex, direction));
     setSelectedNodeId(unit.nodeId);
     setStatus('动作顺序已调整');
   };

@@ -2,11 +2,11 @@ import { useEffect, useMemo, useState } from 'react';
 import { App as AntApp, Button, Input, InputNumber, Select, Tabs, Tag } from 'antd';
 import { useWorkbench } from '../store';
 import { flowUnits, validateSteps } from '../flow/model';
-import { stepKind, stepRef, type WorkbenchElement } from '../types';
+import type { WorkbenchElement } from '../types';
 import { DevicePanel } from './DevicePanel';
+import { FlowStepsEditor } from './FlowStepsEditor';
 
 const kindNames = { point: '取点', roi: '识别区域', template: '参考图', text: '文字识别' } as const;
-const stepNames = { waitImage: '等待画面出现', tapImage: '识别后点击', waitMs: '固定等待' } as const;
 
 function useScene() {
   const project = useWorkbench((s) => s.project);
@@ -75,23 +75,12 @@ function FlowTab() {
         />
       </label>
 
-      <div className="step-preview-list">
-        <div className="panel-section-heading"><strong>动作顺序</strong><span>底层步骤 {scene.steps.length}/20</span></div>
-        {units.map((unit, index) => {
-          const step = unit.steps[0];
-          const element = templates.find((item) => item.ref === stepRef(step));
-          const missing = unit.steps.some((item) => item.type !== 'waitMs' && !templates.some((candidate) => candidate.ref === stepRef(item)));
-          return (
-            <button key={unit.nodeId} type="button" onClick={() => setFlowOpen(true)} className={missing ? 'missing' : ''}>
-              <i>{index + 1}</i>
-              <span>
-                <strong>{unit.pair ? '等待并点击' : stepNames[stepKind(step)]}</strong>
-                <small>{step.type === 'waitMs' ? `${step.ms / 1000} 秒` : element?.label ?? '未选择参考图'}</small>
-              </span>
-              {missing && <em>待检查</em>}
-            </button>
-          );
-        })}
+      <div className="flow-list-section">
+        <div className="panel-section-heading">
+          <strong>动作顺序</strong>
+          <span>{units.length} 个动作 · 底层 {scene.steps.length}/20</span>
+        </div>
+        <FlowStepsEditor scene={scene} templates={templates} />
       </div>
 
       <div className="consumes-summary">

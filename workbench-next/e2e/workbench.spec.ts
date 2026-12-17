@@ -50,7 +50,7 @@ test('import screenshot, create template, generate pair, save and export', async
 
   await page.locator('.flow-palette .ant-select').click();
   await page.locator('.ant-select-item-option').filter({ hasText: '邮件入口' }).click();
-  await page.getByRole('button', { name: '＋ 等待并点击' }).click();
+  await page.locator('.flow-palette').getByRole('button', { name: '＋ 等待并点击' }).click();
   await expect(page.locator('.flow-node-card.action')).toHaveCount(1);
   await expect(page.locator('.flow-node-card.action').first()).toContainText('邮件入口');
   await expect(page.locator('.flow-node-dot')).toHaveCount(0);
@@ -65,6 +65,14 @@ test('import screenshot, create template, generate pair, save and export', async
   await page.getByRole('button', { name: '× 关闭' }).click();
   await expect(page.locator('.flow-fullscreen')).toHaveCount(0);
 
+  const actionRows = page.locator('.flow-step-row');
+  await expect(actionRows).toHaveCount(2);
+  await actionRows.nth(1).locator('.flow-step-main').click();
+  await expect(actionRows.nth(1).locator('.flow-step-properties')).toBeVisible();
+  await page.screenshot({ path: 'test-results/flow-list-editing.png', fullPage: true });
+  await actionRows.nth(1).getByRole('button', { name: '↑ 上移' }).click();
+  await expect(page.locator('.flow-step-row').first()).toContainText('等待并点击');
+
   const downloadPromise = page.waitForEvent('download');
   await page.getByRole('button', { name: '导出工程包' }).click();
   const download = await downloadPromise;
@@ -75,6 +83,7 @@ test('import screenshot, create template, generate pair, save and export', async
   const pkg = JSON.parse(await readFile(path, 'utf8'));
   expect(pkg.format).toBe('sgs-workbench/engineer-package');
   expect(pkg.recipe.scenes[0].steps).toHaveLength(3);
+  expect(pkg.recipe.scenes[0].steps.map((step: { type: string }) => step.type)).toEqual(['waitImage', 'tap', 'waitMs']);
   expect(Object.keys(pkg.assets)).toHaveLength(1);
   const elementId = pkg.recipe.scenes[0].elements[0].id;
   expect(pkg.recipe.scenes[0].elements[0].bindings['emu-ld-960x540'].template.asset).toContain(elementId);
@@ -84,6 +93,7 @@ test('import screenshot, create template, generate pair, save and export', async
   await expect(page.locator('.frame-row')).toContainText('home');
   await expect(page.locator('.context-meta')).toContainText('3 个步骤');
   await page.locator('.right-panel .ant-tabs-tab').filter({ hasText: '流程' }).click();
+  await expect(page.locator('.flow-step-row').first()).toContainText('等待并点击');
   await page.getByRole('button', { name: '打开节点画布' }).click();
   await expect(page.locator('.flow-node-card.action')).toHaveCount(2);
   await page.locator('.flow-view-toggle .ant-switch').click();

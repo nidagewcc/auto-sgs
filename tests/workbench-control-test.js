@@ -9,6 +9,9 @@ const calls = [];
 async function execute(args) {
   calls.push(args);
   if (args[0] === 'recipe' && args[1] === 'run') { runStarted(); return pending; }
+  if (args[0] === 'input') {
+    return { code:0, stderr:'', stdout:JSON.stringify({ ok:true, accepted:true, action:args[1] }) + '\n' };
+  }
   const command = args[1];
   return { code:0, stderr:'', stdout:JSON.stringify({ schema:'sgs-workbench/recipe-run', schemaVersion:1, rid:'r1234567890123abcd', result:'ok', state:command === 'check' ? 'checked' : command === 'run' ? 'succeeded' : 'stopped' }) + '\n' };
 }
@@ -24,9 +27,19 @@ async function execute(args) {
     response = await fetch(url + '/api/status', { headers:{ Origin:'null', 'X-AutoSGS-Token':token } });
     assert.strictEqual(response.status, 200);
     assert.strictEqual(response.headers.get('access-control-allow-origin'), 'null');
-    function post(action) {
-      return fetch(url + '/api/action', { method:'POST', headers:{ Origin:'null', 'Content-Type':'application/json', 'X-AutoSGS-Token':token }, body:JSON.stringify({ action, serial:'emulator-5554', sceneId:'scene_test' }) });
+    function post(action, extra = {}) {
+      return fetch(url + '/api/action', { method:'POST', headers:{ Origin:'null', 'Content-Type':'application/json', 'X-AutoSGS-Token':token }, body:JSON.stringify({ action, serial:'emulator-5554', sceneId:'scene_test', ...extra }) });
     }
+    response = await post('input-tap', { x:202, y:156 });
+    assert.strictEqual(response.status, 200);
+    let payload = await response.json();
+    assert.strictEqual(payload.input.action, 'tap');
+    response = await post('input-swipe', { x1:460, y1:520, x2:80, y2:520, durationMs:350 });
+    assert.strictEqual(response.status, 200);
+    response = await post('input-tap', { x:'202;rm', y:156 });
+    assert.strictEqual(response.status, 400);
+    assert(calls.some(args => args.join(' ') === 'input tap --serial emulator-5554 --x 202 --y 156'));
+    assert(calls.some(args => args.join(' ') === 'input swipe --serial emulator-5554 --x1 460 --y1 520 --x2 80 --y2 520 --duration 350'));
     const runningResponse = post('recipe-run');
     await started;
     response = await post('recipe-check');
