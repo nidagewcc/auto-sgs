@@ -1,6 +1,7 @@
 // daily-recovery.js -- conservative daily boundary recovery (Rhino ES5).
 sgs = (typeof sgs === "undefined") ? {} : sgs;
 sgs.dailyRecovery = (function () {
+    var lastMode = "unknown";
     function throwCancelled(check) {
         if (check && check()) {
             var e = new Error("日常任务已取消");
@@ -72,6 +73,10 @@ sgs.dailyRecovery = (function () {
         var ratio = im.getWidth() / im.getHeight();
         return Math.abs(ratio - 2772 / 1280) < 0.22;
     }
+    function emulatorFrame(im) {
+        return !!im && im.getWidth && im.getHeight
+            && im.getWidth() === 960 && im.getHeight() === 540;
+    }
     function strictHome(im, state) {
         if (!landscape(im)) return false;
         var v = sgs.vision, a = sgs.ANCHOR, roi = sgs.ROI && sgs.ROI.playerInfo;
@@ -85,6 +90,11 @@ sgs.dailyRecovery = (function () {
     }
     function homeReady(img) {
         var im = img || sgs.vision.frame(true);
+        if (emulatorFrame(im)) {
+            lastMode = "emu";
+            return !!(sgs.dailyRecoveryEmu && sgs.dailyRecoveryEmu.homeReady(im));
+        }
+        lastMode = "real";
         if (!landscape(im)) return false;
         return strictHome(im, inspect(im));
     }
@@ -97,6 +107,7 @@ sgs.dailyRecovery = (function () {
     }
     function ensureHome(lastTaskId, checkCancelled, initial) {
         var v = sgs.vision, start = new Date().getTime(), consecutive = 0;
+        lastMode = "unknown";
         // initial is retained for callers; login is always performed manually.
         var ts = sgs.tasks || {}, x = ts.xiaoqiao;
         var j = ts.junqing, z = ts.zhuxian;
@@ -114,6 +125,12 @@ sgs.dailyRecovery = (function () {
             var im = v.frame(true);
             check();
             if (!im) return false;
+            if (emulatorFrame(im)) {
+                lastMode = "emu";
+                if (!sgs.dailyRecoveryEmu) return false;
+                return sgs.dailyRecoveryEmu.ensureHome(lastTaskId, checkCancelled, im);
+            }
+            lastMode = "real";
             if (!landscape(im) || externalApp()) return false;
             var state = inspect(im);
             check();
@@ -152,5 +169,21 @@ sgs.dailyRecovery = (function () {
         check();
         return false;
     }
-    return { homeReady: homeReady, ensureHome: ensureHome };
+    function supportsTask(id) {
+        if (lastMode !== "emu") return true;
+        return !!(sgs.dailyRecoveryEmu && sgs.dailyRecoveryEmu.supportsTask(id));
+    }
+    function stopAfterTask(id, status) {
+        if (status !== "failed" && status !== "unconfirmed") return false;
+        // 模拟器第一阶段只串联邮件→小乔；邮件结果不明也不能继续点小乔。
+        if (lastMode === "emu") return true;
+        // 消费型长流程失败时可能仍在游戏内运行；即使回城也不继续或重试。
+        return id === "xiaoqiao" || id === "zhuxian";
+    }
+    return {
+        homeReady: homeReady,
+        ensureHome: ensureHome,
+        supportsTask: supportsTask,
+        stopAfterTask: stopAfterTask
+    };
 })();

@@ -6,6 +6,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const root = path.join(__dirname, '..');
 function harness(frames, options = {}) {
+    const emu = options.emu === true;
     const calls = { taps: [], captures: 0, ensure: 0, sleeps: 0, queries: [] };
     let now = 0, index = 0, cancelled = false;
     function Clock() { this.getTime = () => now; }
@@ -13,13 +14,14 @@ function harness(frames, options = {}) {
         currentPackage: () => { if (options.packageError) throw new Error('accessibility unavailable'); return Object.hasOwn(options, 'pkg') ? options.pkg : 'com.sanguosha.mjz.mi'; },
         sleep(ms) { now += ms; calls.sleeps++; if (options.cancelSleep) cancelled = true; }
     });
-    for (const file of ['config', 'tasks/mail', 'tasks/xiaoqiao', 'tasks/junqing', 'tasks/zhuxian', 'tasks/playerinfo']) {
+    for (const file of ['config', 'tasks/mail', 'tasks/mail-emu', 'tasks/xiaoqiao', 'tasks/xiaoqiao-emu',
+        'tasks/junqing-emu', 'tasks/junqing', 'tasks/zhuxian', 'tasks/playerinfo']) {
         vm.runInContext(fs.readFileSync(path.join(root, 'src', file + '.js'), 'utf8'), ctx);
     }
     const s = ctx.sgs;
     function image(spec) {
         if (spec === null) return null;
-        return Object.assign({ getWidth: () => 2772, getHeight: () => 1280, texts: {}, hits: {} }, spec);
+        return Object.assign({ getWidth: () => emu ? 960 : 2772, getHeight: () => emu ? 540 : 1280, texts: {}, hits: {} }, spec);
     }
     const imgs = frames.map(image);
     s.game = { PKG: 'com.sanguosha.mjz.mi', ensure(ms) {
@@ -37,18 +39,25 @@ function harness(frames, options = {}) {
         find(name, threshold, rect, im) {
             assert.ok(im, 'image search must use explicit live frame');
             assert.ok(rect, 'no full screen image fallback');
-            assert.ok(threshold >= 0.85); calls.queries.push(name);
+            assert.ok(threshold >= 0.8); calls.queries.push(name);
             return im.hits[name] || null;
         },
         tap(x, y) { calls.taps.push([x, y]); if (options.cancelTap) cancelled = true; },
         isHome() { throw new Error('unsafe isHome fallback'); }
     };
+    vm.runInContext(fs.readFileSync(path.join(root, 'src/daily-recovery-emu.js'), 'utf8'), ctx);
     vm.runInContext(fs.readFileSync(path.join(root, 'src/daily-recovery.js'), 'utf8'), ctx);
     return { s, calls, imgs, check: () => cancelled, cancel: () => { cancelled = true; } };
 }
 function home() {
     return { hits: { 'common/anchor-zhengzhan.png': { x: 2625, y: 1150 } },
         texts: { '1430,0,1780,75': '体力 150/150', '1780,0,2100,75': '精力32/30' } };
+}
+function emuHome() {
+    return { hits: { 'mail-emu/home.png': { x: 919, y: 502 } }, texts: {} };
+}
+function emuHarness(frames, options = {}) {
+    return harness(frames, Object.assign({ emu: true }, options));
 }
 let count = 0;
 function test(name, fn) { fn(); count++; console.log('ok - ' + name); }
@@ -249,5 +258,116 @@ test('foreground switch during recognition prevents both home success and known 
         assert.equal(h.s.dailyRecovery.ensureHome('xiaoqiao', h.check, initial), false);
         assert.equal(h.calls.ensure, 0); assert.deepEqual(h.calls.taps, []);
     }
+});
+test('emulator home uses 960x540 template boundary and two fresh frames', () => {
+    const h = emuHarness([emuHome(), emuHome()]);
+    assert.equal(h.s.dailyRecovery.ensureHome('mail', h.check, true), true);
+    assert.equal(h.calls.captures, 2);
+    assert.deepEqual(h.calls.taps, []);
+    assert.equal(h.s.dailyRecovery.supportsTask('mail'), true);
+    assert.equal(h.s.dailyRecovery.supportsTask('xiaoqiao'), true);
+    assert.equal(h.s.dailyRecovery.supportsTask('junqing'), true);
+    assert.equal(h.s.dailyRecovery.stopAfterTask('mail', 'failed'), true);
+    assert.equal(h.s.dailyRecovery.stopAfterTask('mail', 'unconfirmed'), true);
+    assert.equal(h.s.dailyRecovery.stopAfterTask('mail', 'skipped'), false);
+});
+test('real recovery keeps existing uncertain-task policy', () => {
+    const h = harness([home(), home()]);
+    assert.equal(h.s.dailyRecovery.ensureHome('mail', h.check), true);
+    assert.equal(h.s.dailyRecovery.supportsTask('junqing'), true);
+    assert.equal(h.s.dailyRecovery.stopAfterTask('mail', 'failed'), false);
+    assert.equal(h.s.dailyRecovery.stopAfterTask('junqing', 'unconfirmed'), false);
+    assert.equal(h.s.dailyRecovery.stopAfterTask('xiaoqiao', 'failed'), true);
+    assert.equal(h.s.dailyRecovery.stopAfterTask('zhuxian', 'unconfirmed'), true);
+});
+test('emulator homeReady reuses supplied frame and rejects unknown page', () => {
+    const h = emuHarness([emuHome()]);
+    assert.equal(h.s.dailyRecovery.homeReady(h.imgs[0]), true);
+    assert.equal(h.calls.captures, 0);
+    assert.equal(h.s.dailyRecovery.homeReady({ getWidth: () => 960, getHeight: () => 540, texts: {}, hits: {} }), false);
+});
+test('emulator mail panel closes only through recognized X and then confirms home', () => {
+    const panel = { hits: { 'mail-emu/claim.png': { x: 170, y: 448 }, 'mail-emu/close.png': { x: 902, y: 92 } } };
+    const h = emuHarness([panel, emuHome(), emuHome()]);
+    assert.equal(h.s.dailyRecovery.ensureHome('mail', h.check), true);
+    assert.deepEqual(h.calls.taps, [[902, 92]]);
+});
+test('emulator mail close without claim does not authorize a click', () => {
+    const panel = { hits: { 'mail-emu/close.png': { x: 902, y: 92 } } };
+    const h = emuHarness([panel]);
+    assert.equal(h.s.dailyRecovery.ensureHome('mail', h.check), false);
+    assert.deepEqual(h.calls.taps, []);
+});
+test('emulator junqing result closes recognized X and confirms home', () => {
+    const panel = {
+        texts: { '250,45,720,145': '敌军入侵十万火急' },
+        hits: { 'junqing-emu/close.png': { x: 912, y: 80 } }
+    };
+    const h = emuHarness([panel, emuHome(), emuHome()]);
+    assert.equal(h.s.dailyRecovery.ensureHome('junqing', h.check), true);
+    assert.deepEqual(h.calls.taps, [[912, 80]]);
+});
+test('emulator junqing reward is closed before panel X', () => {
+    const reward = { hits: { 'junqing-emu/reward.png': { x: 480, y: 50 } } };
+    const h = emuHarness([reward, { texts: { '250,45,720,145': '敌军入侵十万火急' }, hits: { 'junqing-emu/close.png': { x: 912, y: 80 } } }, emuHome(), emuHome()]);
+    assert.equal(h.s.dailyRecovery.ensureHome('junqing', h.check), true);
+    assert.deepEqual(h.calls.taps, [[120, 250], [912, 80]]);
+});
+test('emulator reward layer is closed before underlying claim/close controls', () => {
+    const reward = { hits: {
+        'mail-emu/reward.png': { x: 480, y: 90 },
+        'mail-emu/claim.png': { x: 170, y: 448 },
+        'mail-emu/close.png': { x: 902, y: 92 },
+        'mail-emu/continue.png': { x: 480, y: 499 }
+    } };
+    const h = emuHarness([reward, emuHome(), emuHome()]);
+    assert.equal(h.s.dailyRecovery.ensureHome('mail', h.check), true);
+    assert.deepEqual(h.calls.taps, [[480, 499]]);
+});
+test('emulator OCR continue and confirmed reward blank use only measured safe regions', () => {
+    for (const [texts, expected] of [
+        [{ '300,45,660,160': '恭喜获得', '290,450,670,530': '点击任意位置继续' }, [480, 490]],
+        [{ '300,45,660,160': '恭喜获得' }, [120, 250]]
+    ]) {
+        const reward = { hits: {}, texts };
+        const h = emuHarness([reward, emuHome(), emuHome()]);
+        assert.equal(h.s.dailyRecovery.ensureHome('mail', h.check), true);
+        assert.deepEqual(h.calls.taps, [expected]);
+    }
+});
+test('emulator unknown page and wrong task context never tap', () => {
+    for (const last of [null, 'mail', 'xiaoqiao']) {
+        const mail = { hits: { 'mail-emu/claim.png': { x: 170, y: 448 }, 'mail-emu/close.png': { x: 902, y: 92 } } };
+        const h = emuHarness([last === 'xiaoqiao' ? mail : {}]);
+        assert.equal(h.s.dailyRecovery.ensureHome(last, h.check, last === null), false);
+        assert.deepEqual(h.calls.taps, []);
+    }
+});
+test('emulator xiaoqiao result X takes priority over panel X', () => {
+    const result = { hits: {
+        'xiaoqiao-emu/done.png': { x: 490, y: 470 },
+        'xiaoqiao-emu/result-close.png': { x: 758, y: 42 },
+        'xiaoqiao-emu/panel-close.png': { x: 807, y: 116 }
+    } };
+    const panel = { hits: {
+        'xiaoqiao-emu/kaiqi.png': { x: 725, y: 370 },
+        'xiaoqiao-emu/panel-close.png': { x: 807, y: 116 }
+    } };
+    const h = emuHarness([result, panel, emuHome(), emuHome()]);
+    assert.equal(h.s.dailyRecovery.ensureHome('xiaoqiao', h.check), true);
+    assert.deepEqual(h.calls.taps, [[758, 42], [807, 116]]);
+});
+test('emulator again dialog never confirms or clicks through modal', () => {
+    const again = { hits: { 'xiaoqiao-emu/panel-close.png': { x: 807, y: 116 } },
+        texts: { '300,205,660,320': '再次执行' } };
+    const h = emuHarness([again]);
+    assert.equal(h.s.dailyRecovery.ensureHome('xiaoqiao', h.check), false);
+    assert.deepEqual(h.calls.taps, []);
+});
+test('emulator external app is rejected before capture', () => {
+    const h = emuHarness([emuHome()], { pkg: 'other.app' });
+    assert.equal(h.s.dailyRecovery.ensureHome('mail', h.check), false);
+    assert.equal(h.calls.captures, 0);
+    assert.deepEqual(h.calls.taps, []);
 });
 console.log('daily-recovery: ' + count + ' tests passed');

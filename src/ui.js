@@ -112,13 +112,15 @@ sgs.ui = {
         var self = this, removed = 0;
         this._onMainSync(function () {
             try {
+                // WindowInspector 是 API 29+；旧系统没有这个只读枚举接口。
+                if (!android.view.inspector || !android.view.inspector.WindowInspector) return;
                 var roots = android.view.inspector.WindowInspector.getGlobalWindowViews();
                 var candidates = [];
                 for (var i = 0; i < roots.size(); i++) {
                     var view = roots.get(i);
                     if (self._viewIndex(view) >= 0) continue;
                     var lp = view.getLayoutParams();
-                    if (!lp || lp.type != android.view.WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY) continue;
+                    if (!lp || lp.type != self._overlayType()) continue;
                     var tag = String(view.getTag());
                     var owned = tag === "auto-sgs:ball" || tag === "auto-sgs:dock" || tag === "auto-sgs:panel" || tag === "auto-sgs:daily-settings" || tag === "auto-sgs:status" || tag === "auto-sgs:results";
                     // 兼容旧版无标签的球：同时匹配类型、文字、尺寸、背景形状及颜色。
@@ -169,9 +171,18 @@ sgs.ui = {
         return v;
     },
 
+    _overlayType: function () {
+        var types = android.view.WindowManager.LayoutParams;
+        // API 26 以下没有 TYPE_APPLICATION_OVERLAY；访问缺失字段在 Rhino 中会抛错。
+        try {
+            if (types.TYPE_APPLICATION_OVERLAY) return types.TYPE_APPLICATION_OVERLAY;
+        } catch (e) { }
+        return types.TYPE_PHONE;
+    },
+
     _lp: function (w, h, x, y, gravity) {
         var lp = new android.view.WindowManager.LayoutParams();
-        lp.type = android.view.WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY;
+        lp.type = this._overlayType();
         lp.format = android.graphics.PixelFormat.RGBA_8888;
         lp.flags = android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
             | android.view.WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS

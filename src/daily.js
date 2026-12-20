@@ -164,6 +164,13 @@ sgs.daily = {
                     break;
                 }
                 this._check(options);
+                if (typeof sgs.dailyRecovery.supportsTask === "function"
+                    && !sgs.dailyRecovery.supportsTask(item.id)) {
+                    report.aborted = true;
+                    report.error = "当前设备尚未实现该任务的安全边界：" + item.name;
+                    stopRemaining(i, report.error);
+                    break;
+                }
                 item.startedAt = new Date().getTime();
                 if (options.onProgress) options.onProgress(i + 1, report.items.length, item);
                 sgs.log.i("--- 日常 " + (i + 1) + "/" + report.items.length + "：" + item.name + " ---");
@@ -220,8 +227,12 @@ sgs.daily = {
                     stopRemaining(i + 1, report.error);
                     break;
                 }
-                // 消费型长流程失败时可能仍在游戏内运行；即使回城也不继续或重试。
-                if ((item.id === "xiaoqiao" || item.id === "zhuxian") && (item.status === "failed" || item.status === "unconfirmed")) {
+                // 失败/未确认时是否继续由恢复策略决定；模拟器链对任何此类结果都中止。
+                var uncertain = item.status === "failed" || item.status === "unconfirmed";
+                var stopUncertain = typeof sgs.dailyRecovery.stopAfterTask === "function"
+                    ? sgs.dailyRecovery.stopAfterTask(item.id, item.status)
+                    : uncertain && (item.id === "xiaoqiao" || item.id === "zhuxian");
+                if (stopUncertain) {
                     report.aborted = true;
                     report.error = item.name + "结果未确认，停止后续任务以避免交叉执行";
                     stopRemaining(i + 1, report.error);

@@ -32,7 +32,7 @@ function fixture() {
     var context = { sgs: { ui: ui, taskStatus: model }, android: { widget: { LinearLayout: View, ScrollView: View }, view: { Gravity: { BOTTOM: 1, CENTER_HORIZONTAL: 2, CENTER: 4 }, WindowManager: { LayoutParams: { FLAG_NOT_TOUCHABLE: 16 } }, View: { OnClickListener: function (o) { return o; } } } } };
     context.toast = function (message) { notices.push(message); };
     vm.runInNewContext(fs.readFileSync(require('path').join(__dirname, '../src/status-ui.js'), 'utf8'), context);
-    return { ui: ui, api: context.sgs.statusUI, added: added, removed: removed, queue: queue, notices: notices,
+    return { context: context, ui: ui, api: context.sgs.statusUI, added: added, removed: removed, queue: queue, notices: notices,
         flush: function () { while (queue.length) queue.shift()(); },
         current: function (v) { current = v; }, history: function (v) { history = v; }, stops: function () { return stopped; } };
 }
@@ -96,5 +96,39 @@ function texts(v) { return (v.text ? [v.text] : []).concat.apply(v.text ? [v.tex
     assert.equal(f.added.length, 0); assert.equal(f.notices.length, 2);
     assert.equal(f.api._resultsPending, false);
     busy = false; f.api.showResults(); f.flush(); assert.equal(f.added.length, 1);
+})();
+(function captureHidesBadge() {
+    var f = fixture(); f.current(record('running')); f.api.showBadge(); f.flush();
+    var root = f.ui.statusBadgeView;
+    f.ui._onMainSync = function (fn) { fn(); };
+    var delays = [];
+    f.context.sleep = function (ms) { delays.push(ms); };
+    f.context.log = function () {};
+    var captures = 0;
+    f.context.captureScreen = function () {
+        assert.equal(root.visibility, 8);
+        captures++;
+        return {
+            getWidth: function () { return 960; }, getHeight: function () { return 540; },
+            clone: function () { return this; }
+        };
+    };
+    vm.runInNewContext(fs.readFileSync(require('path').join(__dirname, '../src/vision.js'), 'utf8'), f.context);
+    var vision = f.context.sgs.vision;
+    vision._capOk = true;
+    vision._normalize = function (img) { return img; };
+    vision._retire = function () {};
+
+    assert(vision.frame(true));
+    assert.equal(captures, 1);
+    assert.equal(root.visibility, 0);
+    assert.deepStrictEqual(delays, [120]);
+
+    f.context.captureScreen = function () {
+        assert.equal(root.visibility, 8);
+        throw new Error('capture failed');
+    };
+    assert.strictEqual(vision.frame(true), null);
+    assert.equal(root.visibility, 0, 'capture failure must restore the badge');
 })();
 console.log('status-ui: all memory tests passed');

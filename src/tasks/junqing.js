@@ -117,6 +117,11 @@ sgs.tasks.junqing = {
         var check = options && options.checkCancelled ? options.checkCancelled : function () { };
         var progress = options && options.onProgress ? options.onProgress : function () { };
         check();
+        var probe = v.frame(true);
+        if (probe && probe.getWidth && probe.getWidth() === 960 && probe.getHeight && probe.getHeight() === 540) {
+            if (!sgs.tasks.junqingEmu) throw new Error("缺少军情模拟器实现 junqing-emu.js");
+            return sgs.tasks.junqingEmu.run(options);
+        }
         progress("打开军情", "查找可用入口，尚未发起挑战");
         if (!this._openPanel()) {
             sgs.log.i("未出现可用军情入口，未发起挑战");

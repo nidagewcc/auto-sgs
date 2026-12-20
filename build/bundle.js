@@ -382,7 +382,9 @@ sgs.vision = {
         if (!force && this._img) return this._img;
         if (!this._capOk && !this.init()) return null;
         try {
-            var raw = captureScreen();
+            var capture = function () { return captureScreen(); };
+            var raw = sgs.statusUI && typeof sgs.statusUI.captureWithoutBadge === "function"
+                ? sgs.statusUI.captureWithoutBadge(capture) : capture();
             // AutoJs6 的 Image 背后是复用池，下一次 captureScreen 会让旧对象失效
             // （报 "图像资源已被回收"），所以拿到就立刻 clone 一份脱离池子
             try { if (raw) raw = raw.clone(); } catch (ec) { }
@@ -1219,7 +1221,7 @@ sgs.tasks.mailEmu = {
 
     // 左右两块列表/详情区域都避开顶部资源条和底部操作按钮。
     EMPTY_REGIONS: [[20, 110, 390, 425], [390, 110, 940, 425]],
-    EMPTY_PATTERNS: [/暂无邮件/, /没有可领取的附件/, /暂无可领取的附件/, /没有可领取的邮件/, /暂无可领取的邮件/, /无可领取/, /没有邮件啦~?/],
+    EMPTY_PATTERNS: [/暂无邮件/, /没有可领取的附件/, /暂无可领取的附件/, /没有可领取的邮件/, /暂无可领取的邮件/, /暂无可领的邮件/, /无可领取/, /没有邮件啦~?/],
 
     OPEN_WAIT_MS: 8000,
     EVIDENCE_WAIT_MS: 5000,
@@ -2077,6 +2079,227 @@ sgs.tasks.xiaoqiaoEmu = {
 };
 
 
+// ===== src/tasks/junqing-emu.js =====
+
+// tasks/junqing-emu.js —— 紧急军情·一键挑战（雷电模拟器 960×540）
+// 由 junqing.js 在检测到 960×540 帧时派发。只使用当前模拟器帧模板和 OCR，不复用旧真机 ROI。
+// 一键挑战会消耗体力，奖励/已击杀证据必须确认后才返回成功。
+sgs = (typeof sgs === "undefined") ? {} : sgs;
+sgs.tasks = sgs.tasks || {};
+
+sgs.tasks.junqingEmu = {
+    id: "junqing-emu",
+    name: "紧急军情·一键挑战·模拟器960",
+
+    // 日常入口会按可用项目数量换位。只在中下方安全整排寻找军情图标，
+    // 不假定它固定在第三列，也不把相邻桃源居/征战图标当入口。
+    ENTRY: "junqing-emu/entry.png",
+    ENTRY_REGION: [300, 350, 700, 500],
+    ENTRY_TH: 0.8,
+
+    CHALLENGE: "junqing-emu/challenge.png",
+    CHALLENGE_REGION: [820, 410, 960, 540],
+    CHALLENGE_TH: 0.8,
+
+    CLOSE: "junqing-emu/close.png",
+    CLOSE_REGION: [875, 35, 945, 115],
+    CLOSE_TH: 0.8,
+
+    REWARD: "junqing-emu/reward.png",
+    REWARD_REGION: [240, 0, 720, 140],
+    REWARD_TH: 0.8,
+    REWARD_TEXT_REGION: [280, 0, 680, 125],
+    BLANK_TAP: [120, 250],
+
+    CLEARED: "junqing-emu/cleared.png",
+    CLEARED_REGIONS: [
+        [220, 370, 330, 455],
+        [395, 370, 505, 455],
+        [570, 370, 680, 455]
+    ],
+    CLEARED_TH: 0.8,
+
+    PANEL_TEXT_REGION: [250, 45, 720, 145],
+    PANEL_TEXTS: ["敌军入侵", "十万火急", "紧急军情", "一键挑战"],
+    HOME: "mail-emu/home.png",
+    HOME_REGION: [840, 440, 960, 540],
+    HOME_TH: 0.8,
+
+    OPEN_WAIT_MS: 8000,
+    OUTCOME_WAIT_MS: 30000,
+    POLL_MS: 900,
+    UI_WAIT_MS: 3000,
+    CLOSE_ATTEMPTS: 3,
+
+    _cancel: null,
+    _check: function () {
+        if (this._cancel) this._cancel();
+    },
+    _text: function (region, img) {
+        try { return String(sgs.vision.ocrRect(region, img || sgs.vision.frame(true)) || "").replace(/\s+/g, ""); }
+        catch (e) { sgs.log.w("军情模拟器 OCR 失败：" + e); return ""; }
+    },
+    _find: function (template, threshold, region, img) {
+        return sgs.vision.find(template, threshold, region, img || sgs.vision.frame(true));
+    },
+    _panelOpen: function (img) {
+        img = img || sgs.vision.frame(true);
+        var text = this._text(this.PANEL_TEXT_REGION, img);
+        for (var i = 0; i < this.PANEL_TEXTS.length; i++) {
+            if (text.indexOf(this.PANEL_TEXTS[i]) >= 0) return true;
+        }
+        return !!this._find(this.CHALLENGE, this.CHALLENGE_TH, this.CHALLENGE_REGION, img);
+    },
+    _home: function (img) {
+        return !!this._find(this.HOME, this.HOME_TH, this.HOME_REGION, img || sgs.vision.frame(true));
+    },
+    _rewardVisible: function (img) {
+        img = img || sgs.vision.frame(true);
+        if (this._find(this.REWARD, this.REWARD_TH, this.REWARD_REGION, img)) return true;
+        return this._text(this.REWARD_TEXT_REGION, img).indexOf("恭喜获得") >= 0;
+    },
+    _doneCount: function (img) {
+        img = img || sgs.vision.frame(true);
+        var count = 0;
+        for (var i = 0; i < this.CLEARED_REGIONS.length; i++) {
+            if (this._find(this.CLEARED, this.CLEARED_TH, this.CLEARED_REGIONS[i], img)) count++;
+        }
+        return count;
+    },
+    _waitPanel: function () {
+        var deadline = new Date().getTime() + this.OPEN_WAIT_MS;
+        while (new Date().getTime() < deadline) {
+            this._check();
+            var img = sgs.vision.frame(true);
+            if (this._panelOpen(img)) return true;
+            sleep(600);
+        }
+        return false;
+    },
+    _openPanel: function () {
+        var img = sgs.vision.frame(true);
+        if (this._panelOpen(img)) return true;
+        for (var attempt = 1; attempt <= 3; attempt++) {
+            this._check();
+            img = sgs.vision.frame(true);
+            var entry = this._find(this.ENTRY, this.ENTRY_TH, this.ENTRY_REGION, img);
+            if (!entry) {
+                sgs.log.w("第 " + attempt + " 轮未识别到紧急军情入口");
+                if (attempt < 3) sleep(700);
+                continue;
+            }
+            this._check();
+            sgs.vision.clickRect(entry);
+            sgs.log.i("点击紧急军情模拟器入口（第 " + attempt + " 轮）");
+            if (this._waitPanel()) return true;
+            // 点击后没有确认军情标题/一键挑战按钮时，不能把未知页面当作成功。
+            // 后续由日常恢复器处理已知军情页，未知页直接停止，避免继续消费点击。
+            sgs.log.w("点击入口后未确认紧急军情列表");
+            return false;
+        }
+        try {
+            var p = sgs.debugShots.save(sgs.vision.frame(true), "junqing_emu_entry_missing");
+            sgs.log.w("未确认紧急军情面板，已保存调试图 " + p);
+        } catch (e) { sgs.log.w("军情入口调试图保存失败 " + e); }
+        return false;
+    },
+    _closeReward: function () {
+        for (var attempt = 1; attempt <= 3; attempt++) {
+            this._check();
+            var img = sgs.vision.frame(true);
+            if (!this._rewardVisible(img)) return true;
+            // 只有奖励模板/OCR 已确认时才点击素材记录的遮罩空白区。
+            sgs.vision.clickPointAt(this.BLANK_TAP[0], this.BLANK_TAP[1]);
+            var deadline = new Date().getTime() + this.UI_WAIT_MS;
+            while (new Date().getTime() < deadline) {
+                this._check();
+                sleep(600);
+                if (!this._rewardVisible(sgs.vision.frame(true))) return true;
+            }
+            sgs.log.w("军情奖励浮层仍在，第 " + attempt + " 次关闭未确认");
+        }
+        return !this._rewardVisible(sgs.vision.frame(true));
+    },
+    _closePanel: function () {
+        for (var attempt = 1; attempt <= this.CLOSE_ATTEMPTS; attempt++) {
+            this._check();
+            var img = sgs.vision.frame(true);
+            if (this._home(img) && !this._panelOpen(img)) return true;
+            var close = this._find(this.CLOSE, this.CLOSE_TH, this.CLOSE_REGION, img);
+            if (!close) {
+                sgs.log.w("第 " + attempt + " 次未识别到军情关闭 X");
+                sleep(700);
+                continue;
+            }
+            this._check();
+            sgs.vision.clickRect(close);
+            sgs.log.i("点击军情关闭 X（第 " + attempt + " 轮）");
+            var deadline = new Date().getTime() + this.UI_WAIT_MS;
+            while (new Date().getTime() < deadline) {
+                this._check();
+                sleep(600);
+                var next = sgs.vision.frame(true);
+                if (this._home(next) && !this._panelOpen(next)) return true;
+            }
+        }
+        return false;
+    },
+    run: function (options) {
+        var check = options && options.checkCancelled ? options.checkCancelled : function () { };
+        var progress = options && options.onProgress ? options.onProgress : function () { };
+        this._cancel = check;
+        check();
+        progress("打开军情", "识别主城入口并确认军情列表");
+        if (!this._openPanel()) return { status: "skipped", message: "未确认紧急军情入口或列表，未发起挑战" };
+
+        var panel = sgs.vision.frame(true);
+        var doneBefore = this._doneCount(panel);
+        if (doneBefore === this.CLEARED_REGIONS.length) {
+            sgs.log.i("紧急军情三关均已击杀，跳过本轮挑战");
+            if (!this._closePanel()) throw new Error("已完成军情但未确认返回主城");
+            return { status: "skipped", message: "三关均已识别为已击杀，未重复消耗体力" };
+        }
+
+        check();
+        var challenge = this._find(this.CHALLENGE, this.CHALLENGE_TH, this.CHALLENGE_REGION, panel);
+        if (!challenge) throw new Error("未识别到紧急军情“一键挑战”按钮，未发起挑战");
+        check();
+        sgs.vision.clickRect(challenge);
+        sgs.log.i("点击紧急军情“一键挑战”");
+        progress("核对挑战", "等待奖励或三关已击杀证据");
+
+        var rewardSeen = false, done = doneBefore;
+        var deadline = new Date().getTime() + this.OUTCOME_WAIT_MS;
+        while (new Date().getTime() < deadline) {
+            check();
+            var img = sgs.vision.frame(true);
+            if (this._rewardVisible(img)) {
+                rewardSeen = true;
+                if (!this._closeReward()) throw new Error("军情奖励浮层未能确认关闭");
+                continue;
+            }
+            if (this._panelOpen(img)) {
+                done = this._doneCount(img);
+                if (done === this.CLEARED_REGIONS.length) break;
+            }
+            sleep(this.POLL_MS);
+        }
+
+        if (rewardSeen || done === this.CLEARED_REGIONS.length) {
+            progress("返回主城", "已取得奖励/击杀证据，关闭军情列表");
+            if (!this._closePanel()) throw new Error("军情列表未能关闭并确认回到主城");
+            if (done === this.CLEARED_REGIONS.length) {
+                return { status: "success", message: "已确认三关击杀并返回主城" };
+            }
+            return { status: "unconfirmed", message: "已确认奖励并返回主城，但未确认三关均显示已击杀" };
+        }
+
+        if (!this._closePanel()) throw new Error("军情结果未知且未能安全返回主城");
+        return { status: "unconfirmed", message: "未确认军情奖励或三关击杀结果，已停止并返回主城" };
+    }
+};
+
+
 // ===== src/tasks/junqing.js =====
 
 // tasks/junqing.js —— 紧急军情·一键挑战
@@ -2198,6 +2421,11 @@ sgs.tasks.junqing = {
         var check = options && options.checkCancelled ? options.checkCancelled : function () { };
         var progress = options && options.onProgress ? options.onProgress : function () { };
         check();
+        var probe = v.frame(true);
+        if (probe && probe.getWidth && probe.getWidth() === 960 && probe.getHeight && probe.getHeight() === 540) {
+            if (!sgs.tasks.junqingEmu) throw new Error("缺少军情模拟器实现 junqing-emu.js");
+            return sgs.tasks.junqingEmu.run(options);
+        }
         progress("打开军情", "查找可用入口，尚未发起挑战");
         if (!this._openPanel()) {
             sgs.log.i("未出现可用军情入口，未发起挑战");
@@ -2511,11 +2739,175 @@ sgs.tasks.zhuxian = {
 };
 
 
+// ===== src/daily-recovery-emu.js =====
+
+// daily-recovery-emu.js -- 960x540 模拟器的日常边界确认与有限恢复。
+// 只识别邮件/小乔已有模板和明确文字；不使用真机 ROI、固定返回坐标或未知页盲点。
+sgs = (typeof sgs === "undefined") ? {} : sgs;
+sgs.dailyRecoveryEmu = (function () {
+    function isEmulatorFrame(im) {
+        return !!im && im.getWidth && im.getHeight
+            && im.getWidth() === 960 && im.getHeight() === 540;
+    }
+    function throwCancelled(check) {
+        if (check && check()) {
+            var e = new Error("日常任务已取消");
+            e.cancelled = true;
+            throw e;
+        }
+    }
+    function regionText(v, rect, im) {
+        return rect ? String(v.ocrRect(rect, im) || "").replace(/\s+/g, "") : "";
+    }
+    function find(v, im, template, threshold, rect) {
+        if (!template || !rect) return null;
+        return v.find(template, threshold, rect, im);
+    }
+    function center(rect) {
+        return [(rect[0] + rect[2]) / 2, (rect[1] + rect[3]) / 2];
+    }
+    function externalApp() {
+        if (typeof currentPackage !== "function" || !sgs.game || !sgs.game.PKG) return true;
+        try { return currentPackage() !== sgs.game.PKG; } catch (e) { return true; }
+    }
+    function mailRewardVisible(v, m, im) {
+        if (find(v, im, m.REWARD, m.REWARD_TH, m.REWARD_REGION)) return true;
+        var text = regionText(v, m.REWARD_REGION, im);
+        return text.indexOf("恭喜获得") >= 0 || text.indexOf("贡献获得") >= 0;
+    }
+    function inspect(im) {
+        var v = sgs.vision, tasks = sgs.tasks || {}, m = tasks.mailEmu, x = tasks.xiaoqiaoEmu, j = tasks.junqingEmu;
+        var state = { home: false, blocked: false };
+        if (m) {
+            state.mailClaim = find(v, im, m.CLAIM, m.CLAIM_TH, m.CLAIM_REGION);
+            state.mailClose = find(v, im, m.CLOSE, m.CLOSE_TH, m.CLOSE_REGION);
+            state.mailReward = mailRewardVisible(v, m, im);
+            state.mailHome = !!find(v, im, m.HOME, m.HOME_TH, m.HOME_REGION);
+            state.home = state.home || state.mailHome;
+        }
+        if (x) {
+            state.xHome = !!find(v, im, x.HOME, x.HOME_TH, x.HOME_REGION);
+            state.home = state.home || state.xHome;
+            state.xKaiqi = find(v, im, x.KAIQI, x.KAIQI_TH, x.KAIQI_REGION);
+            state.xPanel = regionText(v, x.TAB_REGION, im).indexOf("日常") >= 0 || !!state.xKaiqi;
+            state.xDone = !!find(v, im, x.DONE, x.DONE_TH, x.DONE_REGION);
+            state.xReward = /恭喜获得|贡献获得/.test(regionText(v, x.REWARD_REGION, im));
+            state.xAgain = regionText(v, x.AGAIN_REGION, im).indexOf("再次执行") >= 0;
+            state.xResultDialog = false;
+            var resultText = regionText(v, x.RESULT_TITLE_REGION, im);
+            for (var i = 0; i < x.RESULT_TITLES.length; i++) {
+                if (resultText.indexOf(x.RESULT_TITLES[i]) >= 0) {
+                    state.xResultDialog = true;
+                    break;
+                }
+            }
+        }
+        if (j) {
+            state.jHome = !!find(v, im, j.HOME, j.HOME_TH, j.HOME_REGION);
+            state.home = state.home || state.jHome;
+            state.jReward = !!find(v, im, j.REWARD, j.REWARD_TH, j.REWARD_REGION)
+                || /恭喜获得/.test(regionText(v, j.REWARD_TEXT_REGION, im));
+            state.jChallenge = find(v, im, j.CHALLENGE, j.CHALLENGE_TH, j.CHALLENGE_REGION);
+            state.jPanel = regionText(v, j.PANEL_TEXT_REGION, im).indexOf("十万火急") >= 0
+                || regionText(v, j.PANEL_TEXT_REGION, im).indexOf("紧急军情") >= 0
+                || !!state.jChallenge;
+            state.jClose = find(v, im, j.CLOSE, j.CLOSE_TH, j.CLOSE_REGION);
+        }
+        state.blocked = !!(state.mailClaim || state.mailClose || state.mailReward
+            || state.xPanel || state.xDone || state.xReward || state.xAgain || state.xResultDialog
+            || state.jPanel || state.jReward);
+        return state;
+    }
+    function homeReady(im) {
+        if (!isEmulatorFrame(im)) return false;
+        var state = inspect(im);
+        return state.home && !state.blocked;
+    }
+    function mailRewardPoint(v, m, im) {
+        var cont = find(v, im, m.CONTINUE, m.CONTINUE_TH, m.CONTINUE_REGION);
+        if (cont) return [cont.x, cont.y];
+        // 只有奖励标题已由模板/OCR 确认，才允许点“继续”提示区或左侧空白。
+        if (regionText(v, m.CONTINUE_REGION, im).indexOf("继续") >= 0) return center(m.CONTINUE_REGION);
+        return m.BLANK_TAP;
+    }
+    function nextPoint(lastTaskId, state, im) {
+        var v = sgs.vision, m = sgs.tasks && sgs.tasks.mailEmu, x = sgs.tasks && sgs.tasks.xiaoqiaoEmu,
+            j = sgs.tasks && sgs.tasks.junqingEmu;
+        // “再次执行”可能伴随消耗确认；恢复器绝不点确认，也不能隔着弹窗点面板 X。
+        if (state.xAgain) return null;
+        if (lastTaskId === "mail" && m) {
+            // 奖励遮罩下仍可能识别到领取/关闭，奖励层必须优先处理。
+            if (state.mailReward) return mailRewardPoint(v, m, im);
+            if (state.mailClaim && state.mailClose) return [state.mailClose.x, state.mailClose.y];
+        }
+        if (lastTaskId === "xiaoqiao" && x) {
+            if (state.xReward) return x.BLANK_TAP;
+            if (state.xDone || state.xResultDialog) {
+                var resultClose = find(v, im, x.RESULT_CLOSE, x.RESULT_CLOSE_TH, x.RESULT_CLOSE_REGION);
+                return resultClose ? [resultClose.x, resultClose.y] : null;
+            }
+            if (state.xPanel) {
+                var panelClose = find(v, im, x.PANEL_CLOSE, x.PANEL_CLOSE_TH, x.PANEL_CLOSE_REGION);
+                return panelClose ? [panelClose.x, panelClose.y] : null;
+            }
+        }
+        if (lastTaskId === "junqing" && j) {
+            if (state.jReward) return j.BLANK_TAP;
+            if (state.jPanel) {
+                var junqingClose = state.jClose || find(v, im, j.CLOSE, j.CLOSE_TH, j.CLOSE_REGION);
+                return junqingClose ? [junqingClose.x, junqingClose.y] : null;
+            }
+        }
+        return null;
+    }
+    function ensureHome(lastTaskId, checkCancelled, firstFrame) {
+        var v = sgs.vision, started = new Date().getTime(), consecutive = 0;
+        var pendingFrame = firstFrame || null;
+        function check() { throwCancelled(checkCancelled); }
+        function pause() { sleep(700); check(); }
+        for (var attempt = 0; attempt < 12 && new Date().getTime() - started < 30000; attempt++) {
+            check();
+            if (externalApp()) return false;
+            var im = pendingFrame || v.frame(true);
+            pendingFrame = null;
+            check();
+            if (!isEmulatorFrame(im) || externalApp()) return false;
+            var state = inspect(im);
+            check();
+            if (externalApp()) return false;
+            if (state.home && !state.blocked) {
+                consecutive++;
+                if (consecutive >= 2) return true;
+                pause();
+                continue;
+            }
+            consecutive = 0;
+            var point = nextPoint(lastTaskId, state, im);
+            if (!point) return false;
+            check();
+            if (externalApp()) return false;
+            v.tap(point[0], point[1], 0);
+            pause();
+        }
+        check();
+        return false;
+    }
+    function supportsTask(id) { return id === "mail" || id === "xiaoqiao" || id === "junqing"; }
+    return {
+        isEmulatorFrame: isEmulatorFrame,
+        homeReady: homeReady,
+        ensureHome: ensureHome,
+        supportsTask: supportsTask
+    };
+})();
+
+
 // ===== src/daily-recovery.js =====
 
 // daily-recovery.js -- conservative daily boundary recovery (Rhino ES5).
 sgs = (typeof sgs === "undefined") ? {} : sgs;
 sgs.dailyRecovery = (function () {
+    var lastMode = "unknown";
     function throwCancelled(check) {
         if (check && check()) {
             var e = new Error("日常任务已取消");
@@ -2587,6 +2979,10 @@ sgs.dailyRecovery = (function () {
         var ratio = im.getWidth() / im.getHeight();
         return Math.abs(ratio - 2772 / 1280) < 0.22;
     }
+    function emulatorFrame(im) {
+        return !!im && im.getWidth && im.getHeight
+            && im.getWidth() === 960 && im.getHeight() === 540;
+    }
     function strictHome(im, state) {
         if (!landscape(im)) return false;
         var v = sgs.vision, a = sgs.ANCHOR, roi = sgs.ROI && sgs.ROI.playerInfo;
@@ -2600,6 +2996,11 @@ sgs.dailyRecovery = (function () {
     }
     function homeReady(img) {
         var im = img || sgs.vision.frame(true);
+        if (emulatorFrame(im)) {
+            lastMode = "emu";
+            return !!(sgs.dailyRecoveryEmu && sgs.dailyRecoveryEmu.homeReady(im));
+        }
+        lastMode = "real";
         if (!landscape(im)) return false;
         return strictHome(im, inspect(im));
     }
@@ -2612,6 +3013,7 @@ sgs.dailyRecovery = (function () {
     }
     function ensureHome(lastTaskId, checkCancelled, initial) {
         var v = sgs.vision, start = new Date().getTime(), consecutive = 0;
+        lastMode = "unknown";
         // initial is retained for callers; login is always performed manually.
         var ts = sgs.tasks || {}, x = ts.xiaoqiao;
         var j = ts.junqing, z = ts.zhuxian;
@@ -2629,6 +3031,12 @@ sgs.dailyRecovery = (function () {
             var im = v.frame(true);
             check();
             if (!im) return false;
+            if (emulatorFrame(im)) {
+                lastMode = "emu";
+                if (!sgs.dailyRecoveryEmu) return false;
+                return sgs.dailyRecoveryEmu.ensureHome(lastTaskId, checkCancelled, im);
+            }
+            lastMode = "real";
             if (!landscape(im) || externalApp()) return false;
             var state = inspect(im);
             check();
@@ -2667,7 +3075,23 @@ sgs.dailyRecovery = (function () {
         check();
         return false;
     }
-    return { homeReady: homeReady, ensureHome: ensureHome };
+    function supportsTask(id) {
+        if (lastMode !== "emu") return true;
+        return !!(sgs.dailyRecoveryEmu && sgs.dailyRecoveryEmu.supportsTask(id));
+    }
+    function stopAfterTask(id, status) {
+        if (status !== "failed" && status !== "unconfirmed") return false;
+        // 模拟器第一阶段只串联邮件→小乔；邮件结果不明也不能继续点小乔。
+        if (lastMode === "emu") return true;
+        // 消费型长流程失败时可能仍在游戏内运行；即使回城也不继续或重试。
+        return id === "xiaoqiao" || id === "zhuxian";
+    }
+    return {
+        homeReady: homeReady,
+        ensureHome: ensureHome,
+        supportsTask: supportsTask,
+        stopAfterTask: stopAfterTask
+    };
 })();
 
 
@@ -2839,6 +3263,13 @@ sgs.daily = {
                     break;
                 }
                 this._check(options);
+                if (typeof sgs.dailyRecovery.supportsTask === "function"
+                    && !sgs.dailyRecovery.supportsTask(item.id)) {
+                    report.aborted = true;
+                    report.error = "当前设备尚未实现该任务的安全边界：" + item.name;
+                    stopRemaining(i, report.error);
+                    break;
+                }
                 item.startedAt = new Date().getTime();
                 if (options.onProgress) options.onProgress(i + 1, report.items.length, item);
                 sgs.log.i("--- 日常 " + (i + 1) + "/" + report.items.length + "：" + item.name + " ---");
@@ -2895,8 +3326,12 @@ sgs.daily = {
                     stopRemaining(i + 1, report.error);
                     break;
                 }
-                // 消费型长流程失败时可能仍在游戏内运行；即使回城也不继续或重试。
-                if ((item.id === "xiaoqiao" || item.id === "zhuxian") && (item.status === "failed" || item.status === "unconfirmed")) {
+                // 失败/未确认时是否继续由恢复策略决定；模拟器链对任何此类结果都中止。
+                var uncertain = item.status === "failed" || item.status === "unconfirmed";
+                var stopUncertain = typeof sgs.dailyRecovery.stopAfterTask === "function"
+                    ? sgs.dailyRecovery.stopAfterTask(item.id, item.status)
+                    : uncertain && (item.id === "xiaoqiao" || item.id === "zhuxian");
+                if (stopUncertain) {
                     report.aborted = true;
                     report.error = item.name + "结果未确认，停止后续任务以避免交叉执行";
                     stopRemaining(i + 1, report.error);
@@ -3171,13 +3606,15 @@ sgs.ui = {
         var self = this, removed = 0;
         this._onMainSync(function () {
             try {
+                // WindowInspector 是 API 29+；旧系统没有这个只读枚举接口。
+                if (!android.view.inspector || !android.view.inspector.WindowInspector) return;
                 var roots = android.view.inspector.WindowInspector.getGlobalWindowViews();
                 var candidates = [];
                 for (var i = 0; i < roots.size(); i++) {
                     var view = roots.get(i);
                     if (self._viewIndex(view) >= 0) continue;
                     var lp = view.getLayoutParams();
-                    if (!lp || lp.type != android.view.WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY) continue;
+                    if (!lp || lp.type != self._overlayType()) continue;
                     var tag = String(view.getTag());
                     var owned = tag === "auto-sgs:ball" || tag === "auto-sgs:dock" || tag === "auto-sgs:panel" || tag === "auto-sgs:daily-settings" || tag === "auto-sgs:status" || tag === "auto-sgs:results";
                     // 兼容旧版无标签的球：同时匹配类型、文字、尺寸、背景形状及颜色。
@@ -3228,9 +3665,18 @@ sgs.ui = {
         return v;
     },
 
+    _overlayType: function () {
+        var types = android.view.WindowManager.LayoutParams;
+        // API 26 以下没有 TYPE_APPLICATION_OVERLAY；访问缺失字段在 Rhino 中会抛错。
+        try {
+            if (types.TYPE_APPLICATION_OVERLAY) return types.TYPE_APPLICATION_OVERLAY;
+        } catch (e) { }
+        return types.TYPE_PHONE;
+    },
+
     _lp: function (w, h, x, y, gravity) {
         var lp = new android.view.WindowManager.LayoutParams();
-        lp.type = android.view.WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY;
+        lp.type = this._overlayType();
         lp.format = android.graphics.PixelFormat.RGBA_8888;
         lp.flags = android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
             | android.view.WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
@@ -4157,6 +4603,27 @@ sgs.statusUI = {
         this._badgeTitle.setText(this._title(record) + " · " + this._duration(record));
         this._badgeTitle.setTextColor(sgs.ui.hex(this._state(record.status).color));
         this._badgeDetail.setText(this._detail(record));
+    },
+    // 状态条覆盖在游戏画面上，会挡住底部“执行完成”等模板。只在真正截屏前
+    // 短暂隐藏，并在截屏后恢复；不能改变任务模型，也不能影响悬浮球和停止按钮。
+    captureWithoutBadge: function (capture) {
+        var ui = sgs.ui, view = ui && ui.statusBadgeView;
+        if (!view || typeof ui._onMainSync !== "function") return capture();
+        var onMain = false;
+        try { onMain = android.os.Looper.myLooper() == android.os.Looper.getMainLooper(); } catch (e) { }
+        if (onMain) return capture();
+        ui._onMainSync(function () {
+            if (ui.statusBadgeView === view) view.setVisibility(8);
+        });
+        try {
+            // 等主线程完成一次窗口遍历，避免 MediaProjection 仍拿到隐藏前的合成帧。
+            if (typeof sleep === "function") sleep(120);
+            return capture();
+        } finally {
+            ui._onMainSync(function () {
+                if (ui.statusBadgeView === view) view.setVisibility(0);
+            });
+        }
     },
     refresh: function () {
         var self = this, ui = sgs.ui;

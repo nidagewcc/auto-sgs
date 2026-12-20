@@ -94,7 +94,9 @@ sgs.vision = {
         if (!force && this._img) return this._img;
         if (!this._capOk && !this.init()) return null;
         try {
-            var raw = captureScreen();
+            var capture = function () { return captureScreen(); };
+            var raw = sgs.statusUI && typeof sgs.statusUI.captureWithoutBadge === "function"
+                ? sgs.statusUI.captureWithoutBadge(capture) : capture();
             // AutoJs6 的 Image 背后是复用池，下一次 captureScreen 会让旧对象失效
             // （报 "图像资源已被回收"），所以拿到就立刻 clone 一份脱离池子
             try { if (raw) raw = raw.clone(); } catch (ec) { }

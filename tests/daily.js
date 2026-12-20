@@ -29,7 +29,10 @@ function harness(options = {}) {
             assert.equal(typeof callback, 'function'); assert.equal(typeof initial, 'boolean');
             calls.recovery.push({ lastId, initial });
             return options.recovery ? options.recovery(h, lastId, callback, initial) : true;
-        } }
+        }, ...(options.emulator ? {
+            supportsTask: id => id === 'mail' || id === 'xiaoqiao' || id === 'junqing',
+            stopAfterTask: (id, status) => status === 'failed' || status === 'unconfirmed'
+        } : {}) }
     };
     const context = vm.createContext({ sgs, files: {
         exists: name => memory.has(name),
@@ -108,6 +111,48 @@ test('xiaoqiao skipped continues daily and counts as skipped', () => {
 test('mail failure recovers and continues without retry', () => {
     const h = harness({ tasks: { mail: () => { throw new Error('mail failed'); } } }); const r = h.run();
     assert.deepEqual(ids(h), ['mail', 'xiaoqiao']); assert.deepEqual(plain(statuses(r)), ['failed', 'success']); assert.equal(r.items[0].homeRecovered, true);
+});
+for (const status of ['failed', 'unconfirmed']) test('emulator mail ' + status + ' stops before xiaoqiao even after home recovery', () => {
+    const h = harness({ emulator: true, tasks: { mail: () => ({ status, message: 'evidence missing' }) } });
+    const r = h.run();
+    assert.deepEqual(ids(h), ['mail']);
+    assert.deepEqual(plain(statuses(r)), [status, 'not_run']);
+    assert.equal(r.items[0].homeRecovered, true);
+    assert.equal(r.items[1].status, 'not_run');
+    assert.equal(r.aborted, true);
+});
+test('emulator mail skipped continues to xiaoqiao', () => {
+    const h = harness({ emulator: true, tasks: { mail: () => ({ status: 'skipped', message: 'empty' }) } });
+    const r = h.run();
+    assert.deepEqual(ids(h), ['mail', 'xiaoqiao']);
+    assert.deepEqual(plain(statuses(r)), ['skipped', 'success']);
+    assert.equal(r.aborted, false);
+});
+test('emulator junqing is now allowed after mail', () => {
+    const h = harness({ emulator: true, tasks: {
+        mail: () => ({ status: 'skipped', message: 'empty' }),
+        junqing: () => ({ status: 'success', message: 'cleared' })
+    } });
+    h.seed(selected('mail', 'junqing'));
+    const r = h.run();
+    assert.deepEqual(ids(h), ['mail', 'junqing']);
+    assert.deepEqual(plain(statuses(r)), ['skipped', 'success']);
+    assert.equal(r.aborted, false);
+});
+for (const id of ['playerinfo', 'zhuxian']) test('emulator never starts unsupported real-geometry task ' + id, () => {
+    const h = harness({ emulator: true }); h.seed(selected(id, 'mail'));
+    const r = h.run();
+    assert.deepEqual(ids(h), []);
+    assert.equal(r.items[0].status, 'not_run');
+    assert.match(r.error, /尚未实现该任务的安全边界/);
+    assert.equal(r.aborted, true);
+});
+test('emulator stops after mail before an unsupported later task', () => {
+    const h = harness({ emulator: true }); h.seed(selected('mail', 'zhuxian'));
+    const r = h.run();
+    assert.deepEqual(ids(h), ['mail']);
+    assert.deepEqual(plain(statuses(r)), ['success', 'not_run']);
+    assert.match(r.items[1].message, /尚未实现该任务的安全边界/);
 });
 test('recovery failure stops remaining tasks and reports original result', () => {
     const h = harness({ recovery: (h, last, cb, initial) => initial }); const r = h.run();

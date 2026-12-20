@@ -66,6 +66,27 @@ sgs.statusUI = {
         this._badgeTitle.setTextColor(sgs.ui.hex(this._state(record.status).color));
         this._badgeDetail.setText(this._detail(record));
     },
+    // 状态条覆盖在游戏画面上，会挡住底部“执行完成”等模板。只在真正截屏前
+    // 短暂隐藏，并在截屏后恢复；不能改变任务模型，也不能影响悬浮球和停止按钮。
+    captureWithoutBadge: function (capture) {
+        var ui = sgs.ui, view = ui && ui.statusBadgeView;
+        if (!view || typeof ui._onMainSync !== "function") return capture();
+        var onMain = false;
+        try { onMain = android.os.Looper.myLooper() == android.os.Looper.getMainLooper(); } catch (e) { }
+        if (onMain) return capture();
+        ui._onMainSync(function () {
+            if (ui.statusBadgeView === view) view.setVisibility(8);
+        });
+        try {
+            // 等主线程完成一次窗口遍历，避免 MediaProjection 仍拿到隐藏前的合成帧。
+            if (typeof sleep === "function") sleep(120);
+            return capture();
+        } finally {
+            ui._onMainSync(function () {
+                if (ui.statusBadgeView === view) view.setVisibility(0);
+            });
+        }
+    },
     refresh: function () {
         var self = this, ui = sgs.ui;
         if (this._stopped || ui._disposed || this._refreshPending) return;

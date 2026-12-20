@@ -48,7 +48,8 @@ function load(id, additionalModules) {
         vm.runInContext(fs.readFileSync(path.join(__dirname, '../src/tasks', moduleId + '.js'), 'utf8'), context,
             { filename: 'src/tasks/' + moduleId + '.js' });
     }
-    const taskName = id === 'xiaoqiao-emu' ? 'xiaoqiaoEmu' : id === 'mail-emu' ? 'mailEmu' : id;
+    const taskName = id === 'xiaoqiao-emu' ? 'xiaoqiaoEmu' : id === 'mail-emu' ? 'mailEmu'
+        : id === 'junqing-emu' ? 'junqingEmu' : id;
     return { task: sgs.tasks[taskName], vision, clicks, context, now: () => now };
 }
 function result(value, status) {
@@ -63,7 +64,7 @@ function pointCount(f, point) {
 const cancelled = new Error('test cancellation');
 function expectCancelled(run) { assert.throws(run, error => error === cancelled); }
 
-for (const id of ['mail', 'mail-emu', 'xiaoqiao', 'xiaoqiao-emu', 'junqing', 'zhuxian']) {
+for (const id of ['mail', 'mail-emu', 'xiaoqiao', 'xiaoqiao-emu', 'junqing', 'junqing-emu', 'zhuxian']) {
     test(id + ': initial options.checkCancelled prevents all clicks', () => {
         const f = load(id);
         expectCancelled(() => f.task.run({ checkCancelled() { throw cancelled; } }));
@@ -164,7 +165,7 @@ test('mail: cancellation after navigation prevents claim', () => {
     assert(!f.clicks.some(c => c[0] === 'image' && c[1] === f.task.CLAIM));
 });
 
-function mailEmu(mode, closeWorks = true, initialState = 'home') {
+function mailEmu(mode, closeWorks = true, initialState = 'home', emptyText = '暂无可领取的附件') {
     const f = load('mail-emu');
     let state = initialState;
     let claimClicks = 0;
@@ -183,7 +184,7 @@ function mailEmu(mode, closeWorks = true, initialState = 'home') {
     };
     f.vision.ocrRect = region => {
         if (state === 'reward' && mode === 'reward-text' && region === f.task.REWARD_REGION) return '恭喜获得';
-        if (state === 'mail' && mode === 'empty' && region === f.task.EMPTY_REGIONS[0]) return '暂无可领取的附件';
+        if (state === 'mail' && mode === 'empty' && region === f.task.EMPTY_REGIONS[0]) return emptyText;
         return '';
     };
     f.vision.clickRect = p => {
@@ -232,13 +233,15 @@ test('mail-emu: pre-existing reward overlay is closed before any claim click', (
     assert.strictEqual(m.state(), 'home');
 });
 
-test('mail-emu: explicit empty OCR is skipped without a second claim', () => {
-    const m = mailEmu('empty');
-    result(m.f.task.run(), 'skipped');
-    assert.strictEqual(m.claimClicks(), 1);
-    assert.strictEqual(m.closeClicks(), 1);
-    assert.strictEqual(m.diagnostics(), 0);
-});
+for (const emptyText of ['暂无可领取的附件', '暂无可领的邮件']) {
+    test('mail-emu: empty OCR ' + emptyText + ' is skipped without a second claim', () => {
+        const m = mailEmu('empty', true, 'home', emptyText);
+        result(m.f.task.run(), 'skipped');
+        assert.strictEqual(m.claimClicks(), 1);
+        assert.strictEqual(m.closeClicks(), 1);
+        assert.strictEqual(m.diagnostics(), 0);
+    });
+}
 
 test('mail-emu: clicking claim without reward or empty evidence is unconfirmed and diagnosed', () => {
     const m = mailEmu('none');
@@ -609,6 +612,96 @@ test('junqing: cancellation during native image matching prevents spending click
     f.vision.find = () => { stopped = true; return { x: 2550, y: 1234 }; };
     expectCancelled(() => f.task.run({ checkCancelled() { if (stopped) throw cancelled; } }));
     assert.deepStrictEqual(f.clicks, []);
+});
+
+function junqingEmu(initialState) {
+    const f = load('junqing-emu');
+    let state = initialState === 'done' || initialState === 'reward' ? 'panel' : (initialState || 'home');
+    let reward = initialState === 'reward';
+    let done = initialState === 'done';
+    const frame = { recycle() {}, getWidth: () => 960, getHeight: () => 540 };
+    f.vision.frame = () => frame;
+    f.vision.ocrRect = region => {
+        if (region === f.task.PANEL_TEXT_REGION && state === 'panel') return '敌军入侵十万火急';
+        if (region === f.task.REWARD_TEXT_REGION && reward) return '恭喜获得';
+        return '';
+    };
+    f.vision.find = template => {
+        if (template === f.task.ENTRY) return state === 'home' ? { x: 472, y: 422 } : null;
+        if (template === f.task.CHALLENGE) return state === 'panel' && !done && !reward ? { x: 906, y: 488 } : null;
+        if (template === f.task.REWARD) return reward ? { x: 480, y: 50 } : null;
+        if (template === f.task.CLEARED) return state === 'panel' && done ? { x: 270, y: 410 } : null;
+        if (template === f.task.CLOSE) return state === 'panel' && !reward ? { x: 912, y: 80 } : null;
+        if (template === f.task.HOME) return state === 'home' ? { x: 919, y: 502 } : null;
+        return null;
+    };
+    const clickRect = f.vision.clickRect;
+    f.vision.clickRect = (p) => {
+        clickRect(p);
+        if (p.x === 472 && p.y === 422) state = 'panel';
+        if (p.x === 906 && p.y === 488) { state = 'panel'; reward = true; }
+        if (p.x === 912 && p.y === 80) state = 'home';
+    };
+    const clickPointAt = f.vision.clickPointAt;
+    f.vision.clickPointAt = (x, y) => {
+        clickPointAt(x, y);
+        if (x === f.task.BLANK_TAP[0] && y === f.task.BLANK_TAP[1]) { reward = false; done = true; }
+    };
+    return Object.assign(f, { state: () => state, reward: () => reward, done: () => done });
+}
+
+test('junqing-emu: reward and three cleared badges close safely', () => {
+    const f = junqingEmu('home');
+    const r = f.task.run();
+    result(r, 'success');
+    assert.equal(f.reward(), false);
+    assert.equal(f.state(), 'home');
+    assert(f.clicks.some(c => c[0] === 'rect' && c[1] === 906 && c[2] === 488));
+    assert(f.clicks.some(c => c[0] === 'point' && c[1] === 120 && c[2] === 250));
+    assert(f.clicks.some(c => c[0] === 'rect' && c[1] === 912 && c[2] === 80));
+});
+
+test('junqing-emu: already cleared skips without challenge', () => {
+    const f = junqingEmu('done');
+    const r = f.task.run();
+    result(r, 'skipped');
+    assert(!f.clicks.some(c => c[0] === 'rect' && c[1] === 906 && c[2] === 488));
+    assert(f.clicks.some(c => c[0] === 'rect' && c[1] === 912 && c[2] === 80));
+});
+
+test('junqing-emu: missing entry never uses a fixed fallback click', () => {
+    const f = junqingEmu('home');
+    f.vision.find = template => template === f.task.HOME ? { x: 919, y: 502 } : null;
+    let diagnostics = 0;
+    f.context.sgs.debugShots = { save: () => { diagnostics++; return '/debug/junqing-emu.png'; } };
+    const r = f.task.run();
+    result(r, 'skipped');
+    assert.equal(diagnostics, 1);
+    assert.deepEqual(f.clicks, []);
+});
+
+test('junqing-emu: cancellation after challenge recognition prevents stamina click', () => {
+    const f = junqingEmu('home');
+    let challengeSeen = false;
+    const original = f.vision.find;
+    f.vision.find = template => {
+        const hit = original(template);
+        if (template === f.task.CHALLENGE && hit) challengeSeen = true;
+        return hit;
+    };
+    expectCancelled(() => f.task.run({ checkCancelled() { if (challengeSeen) throw cancelled; } }));
+    assert(!f.clicks.some(c => c[0] === 'rect' && c[1] === 906 && c[2] === 488));
+});
+
+test('junqing: 960 frame dispatches to new emulator implementation', () => {
+    const f = load('junqing', ['junqing-emu']);
+    const frame = { getWidth: () => 960, getHeight: () => 540 };
+    f.vision.frame = () => frame;
+    let received = null;
+    f.context.sgs.tasks.junqingEmu.run = options => { received = options; return { status: 'skipped' }; };
+    const options = { marker: true };
+    assert.deepEqual(f.task.run(options), { status: 'skipped' });
+    assert.strictEqual(received, options);
 });
 
 function zhuxian(attempts, rewardText) {

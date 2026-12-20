@@ -154,6 +154,28 @@ test('repeated queued showBall creates and attaches exactly one ball', () => {
     assert.equal(h.ui.ballLp.title, 'auto-sgs:ball');
 });
 
+test('Android 7 fallback uses TYPE_PHONE and skips unavailable WindowInspector', () => {
+    const h = harness();
+    const LP = h.sandbox.android.view.WindowManager.LayoutParams;
+    const original = LP.TYPE_APPLICATION_OVERLAY;
+    Object.defineProperty(LP, 'TYPE_APPLICATION_OVERLAY', {
+        configurable: true,
+        get() { throw new Error('missing field on API 25'); }
+    });
+    LP.TYPE_PHONE = 2002;
+    h.sandbox.android.view.inspector = undefined;
+    try {
+        const lp = h.ui._lp(54, 54, 0, 0);
+        assert.equal(lp.type, 2002);
+        assert.equal(h.ui.recoverOrphans(), 0);
+        assert.equal(h.logs.some(([level, message]) => level === 'w' && String(message).includes('WindowInspector')), false);
+    } finally {
+        delete LP.TYPE_APPLICATION_OVERLAY;
+        LP.TYPE_APPLICATION_OVERLAY = original;
+        delete LP.TYPE_PHONE;
+    }
+});
+
 test('hide after creation but before queued attach leaves no window', () => {
     const h = harness(); h.ui.showBall(); h.step();
     assert.ok(h.ui.ballView); assert.equal(h.added.length, 0);
