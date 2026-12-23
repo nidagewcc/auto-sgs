@@ -81,7 +81,7 @@
   }
   async function ping() {
     if (!config || !config.url || !config.token) {
-      service.textContent = '本机控制台未启动。请双击项目根目录的「启动工作台.cmd」。';
+      service.textContent = '本机控制台未启动。请在项目根目录运行 node tools\\workbench-control.js --open。';
       online = false; paintButtons(); return;
     }
     try {
@@ -89,7 +89,7 @@
       var result = await response.json();
       if (!response.ok || !result.ok) throw new Error(result.error || '控制台不可用');
       online = true; service.textContent = '本机控制台已连接（仅监听 127.0.0.1）';
-    } catch (error) { online = false; service.textContent = '本机控制台未连接：' + error.message + '。请双击「启动工作台.cmd」。'; }
+    } catch (error) { online = false; service.textContent = '本机控制台未连接：' + error.message + '。请在项目根目录运行 node tools\\workbench-control.js --open。'; }
     paintButtons();
   }
   async function perform(action, body, after) {

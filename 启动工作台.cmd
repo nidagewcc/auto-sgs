@@ -1,4 +1,32 @@
 @echo off
-chcp 65001 >nul
+setlocal
 cd /d "%~dp0"
-start "AutoSGS 本机控制台" /min node tools\workbench-control.js --open
+
+where node >nul 2>nul
+if errorlevel 1 goto node_missing
+
+if exist "workbench-next\dist-offline\index.html" goto launch
+
+echo First launch: building the new workbench...
+pushd "workbench-next"
+if not exist "node_modules" call npm install
+if errorlevel 1 goto build_fail
+call npm run build:offline
+if errorlevel 1 goto build_fail
+popd
+
+:launch
+start "AutoSGS 新版工作台控制台" /min cmd /k node tools\workbench-control.js --open --open-next
+exit /b 0
+
+:build_fail
+popd
+echo.
+echo Workbench build failed. Send a screenshot of this window to Claude.
+pause
+exit /b 1
+
+:node_missing
+echo Node.js was not found in PATH. Please install Node.js 22 or newer.
+pause
+exit /b 1

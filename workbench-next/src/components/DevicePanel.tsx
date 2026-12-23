@@ -96,7 +96,7 @@ export function DevicePanel() {
     void (async () => {
       const config = await loadControlConfig();
       if (!config) {
-        if (!cancelled) setService('本机控制台未连接。请使用离线构建页面，并双击项目根目录的「启动工作台-新版.cmd」。');
+        if (!cancelled) setService('本机控制台未连接。请使用离线构建页面，并双击项目根目录的「启动工作台.cmd」。');
         return;
       }
       try {

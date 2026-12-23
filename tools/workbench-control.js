@@ -190,7 +190,7 @@ if (require.main === module) {
   });
   server.listen(config.port, '127.0.0.1', () => {
     console.log('AutoSGS 本机控制台：http://127.0.0.1:' + config.port + '（仅本机，不可对外访问）');
-    console.log('保持此窗口运行；游戏工作台仍在原来的 index.html 中。');
+    console.log('保持此窗口运行；启动参数决定打开新版或旧版工作台。');
     if (process.argv.includes('--open')) openWorkbench();
   });
 }
