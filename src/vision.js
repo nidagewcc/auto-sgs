@@ -385,6 +385,78 @@ sgs.vision = {
         }
     },
 
+    /**
+     * 返回同一 ROI 内的多个模板候选（中心坐标 + similarity），按分数降序。
+     * 供需要区分“唯一目标”和“多个相似圆钮”的任务使用；接口不可用时返回 null，
+     * 调用方必须按未识别处理，不能退回无歧义假设的点击。
+     */
+    matchCandidates: function (name, threshold, rect, img, limit) {
+        img = img || this.frame();
+        if (!img || typeof images.matchTemplate !== "function") return null;
+        var tpl = this.loadTpl(name);
+        if (!tpl) return null;
+        rect = this._mapRect(rect);
+        var th = threshold || sgs.THRESHOLD.image;
+        var ox = 0, oy = 0, target = img;
+        if (rect) {
+            var iw = img.getWidth(), ih = img.getHeight();
+            rect = [
+                Math.max(0, Math.min(rect[0], iw - 2)),
+                Math.max(0, Math.min(rect[1], ih - 2)),
+                Math.max(1, Math.min(rect[2], iw - 1)),
+                Math.max(1, Math.min(rect[3], ih - 1))
+            ];
+            var rw = rect[2] - rect[0], rh = rect[3] - rect[1];
+            if (rw < tpl.getWidth() || rh < tpl.getHeight()) return null;
+            try {
+                target = images.clip(img, rect[0], rect[1], rw, rh);
+                ox = rect[0]; oy = rect[1];
+            } catch (eClip) {
+                sgs.log.w("[vision] 多候选 ROI 裁剪失败 " + name + "：" + eClip);
+                return null;
+            }
+        }
+        try {
+            var raw = images.matchTemplate(target, tpl, { threshold: th, max: limit || 50 });
+            if (raw && raw.matches) raw = typeof raw.matches === "function" ? raw.matches() : raw.matches;
+            var count = raw && typeof raw.length === "number" ? raw.length : -1;
+            if (count < 0 && raw && typeof raw.size === "function") count = raw.size();
+            if (count < 0) {
+                sgs.log.w("[vision] 多候选返回结构无法识别 " + name + "：" + raw);
+                return null;
+            }
+            var out = [];
+            for (var i = 0; i < count; i++) {
+                var m = raw.get && typeof raw.get === "function" ? raw.get(i) : raw[i];
+                var score = m && m.similarity;
+                if (typeof score === "function") score = score.call(m);
+                var point = m && m.point;
+                if (typeof point === "function") point = point.call(m);
+                if (!point) point = m;
+                var mx = point && point.x, my = point && point.y;
+                if (typeof mx === "function") mx = mx.call(point);
+                if (typeof my === "function") my = my.call(point);
+                if (!m || !isFinite(score) || !isFinite(mx) || !isFinite(my)) {
+                    sgs.log.w("[vision] 多候选字段无法识别 " + name + "：" + m);
+                    return null;
+                }
+                score = Number(score);
+                mx = Number(mx);
+                my = Number(my);
+                out.push({
+                    x: mx + ox + Math.round(tpl.getWidth() / 2),
+                    y: my + oy + Math.round(tpl.getHeight() / 2),
+                    score: score
+                });
+            }
+            out.sort(function (a, b) { return b.score - a.score; });
+            return out;
+        } catch (e) {
+            sgs.log.w("[vision] 多候选匹配不可用 " + name + "：" + e);
+            return null;
+        }
+    },
+
     /** 点击图片中心 */
     tapImage: function (name, threshold, rect) {
         var p = this.find(name, threshold, rect);

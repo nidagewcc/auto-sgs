@@ -64,7 +64,7 @@ function pointCount(f, point) {
 const cancelled = new Error('test cancellation');
 function expectCancelled(run) { assert.throws(run, error => error === cancelled); }
 
-for (const id of ['mail', 'mail-emu', 'xiaoqiao', 'xiaoqiao-emu', 'junqing', 'junqing-emu', 'zhuxian']) {
+for (const id of ['mail', 'mail-emu', 'xiaoqiao', 'xiaoqiao-emu', 'junqing', 'junqing-emu', 'shanhe', 'zhuxian']) {
     test(id + ': initial options.checkCancelled prevents all clicks', () => {
         const f = load(id);
         expectCancelled(() => f.task.run({ checkCancelled() { throw cancelled; } }));
@@ -635,6 +635,13 @@ function junqingEmu(initialState) {
         if (template === f.task.HOME) return state === 'home' ? { x: 919, y: 502 } : null;
         return null;
     };
+    f.vision.matchCandidates = (template, threshold, region, img, limit) => {
+        assert.strictEqual(template, f.task.ENTRY);
+        assert.strictEqual(threshold, f.task.ENTRY_CANDIDATE_TH);
+        assert.strictEqual(limit, 50);
+        const hit = f.vision.find(template, f.task.ENTRY_TH, region, img);
+        return hit ? [{ x: hit.x, y: hit.y, score: 0.91 }] : [];
+    };
     const clickRect = f.vision.clickRect;
     f.vision.clickRect = (p) => {
         clickRect(p);
@@ -680,6 +687,40 @@ test('junqing-emu: missing entry never uses a fixed fallback click', () => {
     assert.deepEqual(f.clicks, []);
 });
 
+test('junqing-emu: ambiguous similarly scored icons never authorize entry click', () => {
+    const f = junqingEmu('home');
+    f.vision.matchCandidates = () => [
+        { x: 529, y: 422, score: 0.8227 },
+        { x: 357, y: 422, score: 0.8190 },
+        { x: 472, y: 422, score: 0.8114 }
+    ];
+    let diagnostics = 0;
+    f.context.sgs.debugShots = { save: () => { diagnostics++; return '/debug/junqing-ambiguous.png'; } };
+    const r = f.task.run();
+    result(r, 'skipped');
+    assert.strictEqual(diagnostics, 1);
+    assert.deepStrictEqual(f.clicks, []);
+});
+
+test('junqing-emu: sufficiently separated best candidate can open confirmed panel', () => {
+    const f = junqingEmu('home');
+    f.vision.matchCandidates = () => [
+        { x: 472, y: 422, score: 0.9122 },
+        { x: 357, y: 422, score: 0.7941 }
+    ];
+    const r = f.task.run();
+    result(r, 'success');
+    assert(f.clicks.some(c => c[0] === 'rect' && c[1] === 472 && c[2] === 422));
+});
+
+test('junqing-emu: missing multi-candidate support fails closed without click', () => {
+    const f = junqingEmu('home');
+    f.vision.matchCandidates = null;
+    const r = f.task.run();
+    result(r, 'skipped');
+    assert.deepStrictEqual(f.clicks, []);
+});
+
 test('junqing-emu: cancellation after challenge recognition prevents stamina click', () => {
     const f = junqingEmu('home');
     let challengeSeen = false;
@@ -702,6 +743,138 @@ test('junqing: 960 frame dispatches to new emulator implementation', () => {
     const options = { marker: true };
     assert.deepEqual(f.task.run(options), { status: 'skipped' });
     assert.strictEqual(received, options);
+});
+
+function shanhe(state, claimMode = 'disabled') {
+    const f = load('shanhe');
+    let diagnostics = 0;
+    f.context.sgs.debugShots = { save: () => { diagnostics++; return '/debug/shanhe.png'; } };
+    f.vision.frame = () => ({ getWidth: () => 960, getHeight: () => 540 });
+    f.context.sgs.game = { PKG: 'game' };
+    f.context.currentPackage = () => 'game';
+    f.context.sgs.dailyRecovery = { homeReady: () => state === 'home' };
+    f.context.images.pixel = (img, x, y) => y === 499
+        ? (claimMode === 'colored' ? 0xffcc66 : 0xe1e1e1)
+        : (state === 'popup' ? 0x322f20 : 0xfceca0);
+    f.vision.find = (template, threshold, region) => {
+        if (template === f.task.ENTRY && state === 'home') {
+            assert.strictEqual(threshold, f.task.ENTRY_TH);
+            assert.deepStrictEqual(JSON.parse(JSON.stringify(Array.from(region))),
+                JSON.parse(JSON.stringify(f.task.ENTRY_REGION)));
+            return { x: 752, y: 55 };
+        }
+        if (template === f.task.PANEL_TITLE && ['wall', 'popup', 'tasks'].includes(state)) return { x: 174, y: 18 };
+        if (template === f.task.WALL && ['wall', 'popup'].includes(state)) return { x: 382, y: 222 };
+        if (template === f.task.CLAIM_DISABLED && state === 'wall' && claimMode !== 'unknown') {
+            assert.strictEqual(threshold, f.task.CLAIM_DISABLED_TH);
+            return { x: 859, y: 499 };
+        }
+        if (template === f.task.BACK && state !== 'home') return { x: 51, y: 19 };
+        return null;
+    };
+    f.vision.tap = (x, y, jitter) => {
+        assert.strictEqual(jitter, 0);
+        f.clicks.push(['point', x, y]);
+        if (x === 752 && y === 55) state = 'wall';
+        if (x === 51 && y === 19) state = 'home';
+    };
+    f.setState = next => { state = next; };
+    Object.defineProperty(f, 'diagnostics', { get: () => diagnostics });
+    return f;
+}
+
+test('shanhe: disabled claim state opens recognized panel and returns home safely', () => {
+    const f = shanhe('home');
+    const r = f.task.run();
+    result(r, 'skipped');
+    assert.match(r.message, /置灰/);
+    assert.deepStrictEqual(f.clicks, [['point', 752, 55], ['point', 51, 19]]);
+    assert.strictEqual(f.diagnostics, 0);
+});
+
+test('shanhe: missing entry skips without clicks', () => {
+    const f = shanhe('home');
+    f.vision.find = () => null;
+    const r = f.task.run();
+    result(r, 'skipped');
+    assert.deepStrictEqual(f.clicks, []);
+});
+
+test('shanhe: unrecognized claim state is diagnosed and closed without claim click', () => {
+    const f = shanhe('home', 'unknown');
+    const r = f.task.run();
+    result(r, 'unconfirmed');
+    assert.strictEqual(f.diagnostics, 1);
+    assert.deepStrictEqual(f.clicks, [['point', 752, 55], ['point', 51, 19]]);
+});
+
+test('shanhe: colored claim button cannot be classified as disabled by shape alone', () => {
+    const f = shanhe('home', 'colored');
+    result(f.task.run(), 'unconfirmed');
+    assert.strictEqual(f.diagnostics, 1);
+    assert.deepStrictEqual(f.clicks, [['point', 752, 55], ['point', 51, 19]]);
+});
+
+test('shanhe: non-960 frame refuses to run', () => {
+    const f = shanhe('home');
+    f.vision.frame = () => ({ getWidth: () => 1280, getHeight: () => 720, recycle() {} });
+    assert.throws(() => f.task.run(), /仅支持 960×540/);
+    assert.deepStrictEqual(f.clicks, []);
+});
+
+for (const state of ['popup', 'tasks', 'unknown']) {
+    test('shanhe: does not use a generic back arrow on ' + state, () => {
+        const f = shanhe(state);
+        assert.strictEqual(f.task._closePanel(), false);
+        assert.deepStrictEqual(f.clicks, []);
+        assert.strictEqual(f.diagnostics, 1);
+    });
+}
+
+test('shanhe: missing frame cannot authorize entry or return', () => {
+    const f = shanhe('home');
+    f.vision.frame = () => null;
+    assert.throws(() => f.task.run(), /仅支持 960×540/);
+    assert.deepStrictEqual(f.clicks, []);
+});
+
+test('shanhe: unknown page after entry is diagnosed as failure', () => {
+    const f = shanhe('home');
+    const tap = f.vision.tap;
+    f.vision.tap = (...args) => { tap(...args); f.setState('unknown'); };
+    assert.throws(() => f.task.run(), /未确认奖励墙/);
+    assert.deepStrictEqual(f.clicks, [['point', 752, 55]]);
+    assert.strictEqual(f.diagnostics, 1);
+});
+
+test('shanhe: delayed return transition is allowed to finish without extra clicks', () => {
+    const f = shanhe('home');
+    const homeReady = f.context.sgs.dailyRecovery.homeReady;
+    const tap = f.vision.tap;
+    let returnedAt = null;
+    f.vision.tap = (...args) => {
+        tap(...args);
+        if (args[0] === 51) returnedAt = f.now();
+    };
+    f.context.sgs.dailyRecovery.homeReady = () => homeReady()
+        && (returnedAt === null || f.now() - returnedAt >= 10000);
+    result(f.task.run(), 'skipped');
+    assert.deepStrictEqual(f.clicks, [['point', 752, 55], ['point', 51, 19]]);
+});
+
+test('shanhe: unknown page after return is not clicked again', () => {
+    const f = shanhe('home');
+    const tap = f.vision.tap;
+    f.vision.tap = (...args) => { tap(...args); if (args[0] === 51) f.setState('unknown'); };
+    assert.throws(() => f.task.run(), /未能安全返回主城/);
+    assert.deepStrictEqual(f.clicks, [['point', 752, 55], ['point', 51, 19]]);
+    assert.strictEqual(f.diagnostics, 1);
+});
+
+test('shanhe: cancellation after entry prevents return click', () => {
+    const f = shanhe('home');
+    expectCancelled(() => f.task.run({ checkCancelled() { if (f.clicks.length) throw cancelled; } }));
+    assert.deepStrictEqual(f.clicks, [['point', 752, 55]]);
 });
 
 function zhuxian(attempts, rewardText) {

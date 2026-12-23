@@ -10,9 +10,15 @@ sgs.tasks.junqingEmu = {
 
     // 日常入口会按可用项目数量换位。只在中下方安全整排寻找军情图标，
     // 不假定它固定在第三列，也不把相邻桃源居/征战图标当入口。
-    ENTRY: "junqing-emu/entry.png",
+    // 旧 60×60 模板包含所有金色圆钮共有的外圈和蓝底，相邻图标也能超过 0.8。
+    // 32×32 中央特征只保留军情图标本体；历史真入口约 0.91+，已确认误报低于 0.46。
+    ENTRY: "junqing-emu/entry-glyph.png",
     ENTRY_REGION: [300, 350, 700, 500],
     ENTRY_TH: 0.8,
+    // 即使使用中央特征，也保留多候选分差保护；无法明确唯一时宁可跳过。
+    ENTRY_CANDIDATE_TH: 0.55,
+    ENTRY_MIN_SCORE_GAP: 0.06,
+    ENTRY_NMS_DISTANCE: 42,
 
     CHALLENGE: "junqing-emu/challenge.png",
     CHALLENGE_REGION: [820, 410, 960, 540],
@@ -59,6 +65,48 @@ sgs.tasks.junqingEmu = {
     _find: function (template, threshold, region, img) {
         return sgs.vision.find(template, threshold, region, img || sgs.vision.frame(true));
     },
+    _findEntry: function (img) {
+        if (!sgs.vision || typeof sgs.vision.matchCandidates !== "function") {
+            sgs.log.w("当前 vision 不支持军情多候选校验，不点击入口");
+            return null;
+        }
+        var candidates = sgs.vision.matchCandidates(
+            this.ENTRY, this.ENTRY_CANDIDATE_TH, this.ENTRY_REGION, img, 50);
+        if (!candidates || !candidates.length) {
+            sgs.log.i("军情入口没有达到候选阈值 " + this.ENTRY_CANDIDATE_TH + " 的图像响应");
+            return null;
+        }
+
+        // 同一图标的相邻像素响应不是第二个入口；只保留相距足够远的候选。
+        var distinct = [];
+        for (var i = 0; i < candidates.length; i++) {
+            var c = candidates[i], duplicate = false;
+            for (var j = 0; j < distinct.length; j++) {
+                if (Math.abs(c.x - distinct[j].x) < this.ENTRY_NMS_DISTANCE
+                    && Math.abs(c.y - distinct[j].y) < this.ENTRY_NMS_DISTANCE) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (!duplicate) distinct.push(c);
+        }
+        var details = [];
+        for (var k = 0; k < Math.min(4, distinct.length); k++) {
+            details.push(distinct[k].score.toFixed(3) + "@" + distinct[k].x + "," + distinct[k].y);
+        }
+        sgs.log.i("军情入口候选（前四）：" + details.join("；"));
+        if (!distinct.length || distinct[0].score < this.ENTRY_TH) return null;
+        if (distinct.length > 1) {
+            var gap = distinct[0].score - distinct[1].score;
+            if (gap < this.ENTRY_MIN_SCORE_GAP) {
+                sgs.log.w("军情入口候选不唯一，最高分=" + distinct[0].score.toFixed(3)
+                    + "，次高分=" + distinct[1].score.toFixed(3)
+                    + "，分差=" + gap.toFixed(3) + "；本轮不点击");
+                return null;
+            }
+        }
+        return distinct[0];
+    },
     _panelOpen: function (img) {
         img = img || sgs.vision.frame(true);
         var text = this._text(this.PANEL_TEXT_REGION, img);
@@ -99,7 +147,7 @@ sgs.tasks.junqingEmu = {
         for (var attempt = 1; attempt <= 3; attempt++) {
             this._check();
             img = sgs.vision.frame(true);
-            var entry = this._find(this.ENTRY, this.ENTRY_TH, this.ENTRY_REGION, img);
+            var entry = this._findEntry(img);
             if (!entry) {
                 sgs.log.w("第 " + attempt + " 轮未识别到紧急军情入口");
                 if (attempt < 3) sleep(700);

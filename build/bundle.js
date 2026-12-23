@@ -673,6 +673,78 @@ sgs.vision = {
         }
     },
 
+    /**
+     * 返回同一 ROI 内的多个模板候选（中心坐标 + similarity），按分数降序。
+     * 供需要区分“唯一目标”和“多个相似圆钮”的任务使用；接口不可用时返回 null，
+     * 调用方必须按未识别处理，不能退回无歧义假设的点击。
+     */
+    matchCandidates: function (name, threshold, rect, img, limit) {
+        img = img || this.frame();
+        if (!img || typeof images.matchTemplate !== "function") return null;
+        var tpl = this.loadTpl(name);
+        if (!tpl) return null;
+        rect = this._mapRect(rect);
+        var th = threshold || sgs.THRESHOLD.image;
+        var ox = 0, oy = 0, target = img;
+        if (rect) {
+            var iw = img.getWidth(), ih = img.getHeight();
+            rect = [
+                Math.max(0, Math.min(rect[0], iw - 2)),
+                Math.max(0, Math.min(rect[1], ih - 2)),
+                Math.max(1, Math.min(rect[2], iw - 1)),
+                Math.max(1, Math.min(rect[3], ih - 1))
+            ];
+            var rw = rect[2] - rect[0], rh = rect[3] - rect[1];
+            if (rw < tpl.getWidth() || rh < tpl.getHeight()) return null;
+            try {
+                target = images.clip(img, rect[0], rect[1], rw, rh);
+                ox = rect[0]; oy = rect[1];
+            } catch (eClip) {
+                sgs.log.w("[vision] 多候选 ROI 裁剪失败 " + name + "：" + eClip);
+                return null;
+            }
+        }
+        try {
+            var raw = images.matchTemplate(target, tpl, { threshold: th, max: limit || 50 });
+            if (raw && raw.matches) raw = typeof raw.matches === "function" ? raw.matches() : raw.matches;
+            var count = raw && typeof raw.length === "number" ? raw.length : -1;
+            if (count < 0 && raw && typeof raw.size === "function") count = raw.size();
+            if (count < 0) {
+                sgs.log.w("[vision] 多候选返回结构无法识别 " + name + "：" + raw);
+                return null;
+            }
+            var out = [];
+            for (var i = 0; i < count; i++) {
+                var m = raw.get && typeof raw.get === "function" ? raw.get(i) : raw[i];
+                var score = m && m.similarity;
+                if (typeof score === "function") score = score.call(m);
+                var point = m && m.point;
+                if (typeof point === "function") point = point.call(m);
+                if (!point) point = m;
+                var mx = point && point.x, my = point && point.y;
+                if (typeof mx === "function") mx = mx.call(point);
+                if (typeof my === "function") my = my.call(point);
+                if (!m || !isFinite(score) || !isFinite(mx) || !isFinite(my)) {
+                    sgs.log.w("[vision] 多候选字段无法识别 " + name + "：" + m);
+                    return null;
+                }
+                score = Number(score);
+                mx = Number(mx);
+                my = Number(my);
+                out.push({
+                    x: mx + ox + Math.round(tpl.getWidth() / 2),
+                    y: my + oy + Math.round(tpl.getHeight() / 2),
+                    score: score
+                });
+            }
+            out.sort(function (a, b) { return b.score - a.score; });
+            return out;
+        } catch (e) {
+            sgs.log.w("[vision] 多候选匹配不可用 " + name + "：" + e);
+            return null;
+        }
+    },
+
     /** 点击图片中心 */
     tapImage: function (name, threshold, rect) {
         var p = this.find(name, threshold, rect);
@@ -2093,9 +2165,15 @@ sgs.tasks.junqingEmu = {
 
     // 日常入口会按可用项目数量换位。只在中下方安全整排寻找军情图标，
     // 不假定它固定在第三列，也不把相邻桃源居/征战图标当入口。
-    ENTRY: "junqing-emu/entry.png",
+    // 旧 60×60 模板包含所有金色圆钮共有的外圈和蓝底，相邻图标也能超过 0.8。
+    // 32×32 中央特征只保留军情图标本体；历史真入口约 0.91+，已确认误报低于 0.46。
+    ENTRY: "junqing-emu/entry-glyph.png",
     ENTRY_REGION: [300, 350, 700, 500],
     ENTRY_TH: 0.8,
+    // 即使使用中央特征，也保留多候选分差保护；无法明确唯一时宁可跳过。
+    ENTRY_CANDIDATE_TH: 0.55,
+    ENTRY_MIN_SCORE_GAP: 0.06,
+    ENTRY_NMS_DISTANCE: 42,
 
     CHALLENGE: "junqing-emu/challenge.png",
     CHALLENGE_REGION: [820, 410, 960, 540],
@@ -2142,6 +2220,48 @@ sgs.tasks.junqingEmu = {
     _find: function (template, threshold, region, img) {
         return sgs.vision.find(template, threshold, region, img || sgs.vision.frame(true));
     },
+    _findEntry: function (img) {
+        if (!sgs.vision || typeof sgs.vision.matchCandidates !== "function") {
+            sgs.log.w("当前 vision 不支持军情多候选校验，不点击入口");
+            return null;
+        }
+        var candidates = sgs.vision.matchCandidates(
+            this.ENTRY, this.ENTRY_CANDIDATE_TH, this.ENTRY_REGION, img, 50);
+        if (!candidates || !candidates.length) {
+            sgs.log.i("军情入口没有达到候选阈值 " + this.ENTRY_CANDIDATE_TH + " 的图像响应");
+            return null;
+        }
+
+        // 同一图标的相邻像素响应不是第二个入口；只保留相距足够远的候选。
+        var distinct = [];
+        for (var i = 0; i < candidates.length; i++) {
+            var c = candidates[i], duplicate = false;
+            for (var j = 0; j < distinct.length; j++) {
+                if (Math.abs(c.x - distinct[j].x) < this.ENTRY_NMS_DISTANCE
+                    && Math.abs(c.y - distinct[j].y) < this.ENTRY_NMS_DISTANCE) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (!duplicate) distinct.push(c);
+        }
+        var details = [];
+        for (var k = 0; k < Math.min(4, distinct.length); k++) {
+            details.push(distinct[k].score.toFixed(3) + "@" + distinct[k].x + "," + distinct[k].y);
+        }
+        sgs.log.i("军情入口候选（前四）：" + details.join("；"));
+        if (!distinct.length || distinct[0].score < this.ENTRY_TH) return null;
+        if (distinct.length > 1) {
+            var gap = distinct[0].score - distinct[1].score;
+            if (gap < this.ENTRY_MIN_SCORE_GAP) {
+                sgs.log.w("军情入口候选不唯一，最高分=" + distinct[0].score.toFixed(3)
+                    + "，次高分=" + distinct[1].score.toFixed(3)
+                    + "，分差=" + gap.toFixed(3) + "；本轮不点击");
+                return null;
+            }
+        }
+        return distinct[0];
+    },
     _panelOpen: function (img) {
         img = img || sgs.vision.frame(true);
         var text = this._text(this.PANEL_TEXT_REGION, img);
@@ -2182,7 +2302,7 @@ sgs.tasks.junqingEmu = {
         for (var attempt = 1; attempt <= 3; attempt++) {
             this._check();
             img = sgs.vision.frame(true);
-            var entry = this._find(this.ENTRY, this.ENTRY_TH, this.ENTRY_REGION, img);
+            var entry = this._findEntry(img);
             if (!entry) {
                 sgs.log.w("第 " + attempt + " 轮未识别到紧急军情入口");
                 if (attempt < 3) sleep(700);
@@ -2468,6 +2588,178 @@ sgs.tasks.junqing = {
         sgs.log.i("紧急军情任务完成");
         return { status: done === this.DONE_REGIONS.length ? "success" : "unconfirmed",
             message: "已识别击杀关卡 " + done + "/" + this.DONE_REGIONS.length + "，已返回主城" };
+    }
+};
+
+
+// ===== src/tasks/shanhe.js =====
+
+// tasks/shanhe.js —— 山河绘卷安全巡检（雷电模拟器 960×540）
+// 已采集路径：主城入口 -> 奖励墙 -> 置灰「全部领取」-> 返回主城。
+// 高亮领取态和结算未采集，未知领取状态保存诊断后退出。
+// 严禁购买等级、进阶画卷、玉璧及充值操作。
+sgs = (typeof sgs === "undefined") ? {} : sgs;
+sgs.tasks = sgs.tasks || {};
+
+sgs.tasks.shanhe = {
+    id: "shanhe",
+    name: "山河绘卷·安全巡检·模拟器960",
+    ENTRY: "shanhe-emu/entry.png",
+    ENTRY_REGION: [700, 15, 805, 95],
+    ENTRY_TH: 0.8,
+    PANEL_TITLE: "shanhe-emu/title.png",
+    PANEL_TITLE_REGION: [103, 0, 245, 42],
+    WALL: "shanhe-emu/wall-basic.png",
+    WALL_REGION: [332, 151, 433, 293],
+    PANEL_TH: 0.92,
+    PANEL_WAIT_MS: 8000,
+    CLAIM_DISABLED: "shanhe-emu/claim-disabled.png",
+    CLAIM_REGION: [770, 465, 940, 535],
+    CLAIM_DISABLED_TH: 0.9,
+    BACK: "shanhe-emu/back-arrow.png",
+    BACK_REGION: [10, 0, 91, 44],
+    BACK_TH: 0.9,
+    // 实测点击返回后奖励墙仍可能停留数秒，等待过渡结束再判断回城。
+    UI_WAIT_MS: 20000,
+    CLOSE_ATTEMPTS: 2,
+    _cancel: null,
+    _check: function () {
+        if (this._cancel) this._cancel();
+    },
+    _validFrame: function (img) {
+        return !!img && img.getWidth && img.getHeight
+            && img.getWidth() === 960 && img.getHeight() === 540;
+    },
+    _foreground: function () {
+        try { return currentPackage() === sgs.game.PKG; }
+        catch (e) { return false; }
+    },
+    _panelOpen: function (img) {
+        if (!this._validFrame(img) || !this._foreground()) return false;
+        var v = sgs.vision;
+        if (!v.find(this.PANEL_TITLE, this.PANEL_TH, this.PANEL_TITLE_REGION, img)
+            || !v.find(this.WALL, this.PANEL_TH, this.WALL_REGION, img)) return false;
+        // 相关系数匹配可能命中遮罩下变暗的图案。检查返回箭头金色主体的亮度。
+        // 原始墙面 (52,10) RGB=(252,236,160)，物品信息遮罩下为 (50,47,32)。
+        try {
+            var c = images.pixel(img, 52, 10);
+            return ((c >> 16) & 255) >= 200 && ((c >> 8) & 255) >= 160;
+        } catch (e) { return false; }
+    },
+    _claimDisabled: function (img) {
+        var match = sgs.vision.find(this.CLAIM_DISABLED, this.CLAIM_DISABLED_TH, this.CLAIM_REGION, img);
+        if (!match) return false;
+        // 灰白底在按钮两侧均为中性灰，避免仅凭轮廓匹配误判点亮的金色按钮。
+        try {
+            for (var i = -1; i <= 1; i += 2) {
+                var c = images.pixel(img, match.x + i * 50, match.y);
+                var r = (c >> 16) & 255, g = (c >> 8) & 255, b = c & 255;
+                if (Math.min(r, g, b) < 180 || Math.max(r, g, b) - Math.min(r, g, b) > 12) return false;
+            }
+            return true;
+        } catch (e) { return false; }
+    },
+    _home: function (img) {
+        return this._validFrame(img) && this._foreground()
+            && sgs.dailyRecovery.homeReady(img);
+    },
+    _click: function (point) {
+        this._check();
+        if (!this._foreground()) throw new Error("山河绘卷操作前游戏已离开前台");
+        sgs.vision.tap(point.x, point.y, 0);
+    },
+    _waitPanel: function () {
+        var deadline = new Date().getTime() + this.PANEL_WAIT_MS;
+        while (new Date().getTime() < deadline) {
+            this._check();
+            if (this._panelOpen(sgs.vision.frame(true))) return true;
+            sleep(500);
+        }
+        return false;
+    },
+    _openPanel: function () {
+        var v = sgs.vision;
+        for (var attempt = 1; attempt <= 3; attempt++) {
+            this._check();
+            var img = v.frame(true);
+            if (this._panelOpen(img)) return true;
+            if (!this._home(img)) {
+                this._saveUnknownState("shanhe_page_unknown");
+                throw new Error("山河绘卷入口查找前未确认主城");
+            }
+            var entry = v.find(this.ENTRY, this.ENTRY_TH, this.ENTRY_REGION, img);
+            if (!entry) {
+                sgs.log.w("第 " + attempt + " 轮未识别到山河绘卷入口");
+                if (attempt < 3) sleep(600);
+                continue;
+            }
+            this._click(entry);
+            sgs.log.i("点击山河绘卷入口（第 " + attempt + " 轮）");
+            if (this._waitPanel()) return true;
+            this._saveUnknownState("shanhe_panel_unknown");
+            throw new Error("点击山河绘卷入口后未确认奖励墙");
+        }
+        return false;
+    },
+    _closePanel: function () {
+        var v = sgs.vision;
+        for (var attempt = 1; attempt <= this.CLOSE_ATTEMPTS; attempt++) {
+            this._check();
+            var img = v.frame(true);
+            if (this._home(img)) return true;
+            if (!this._panelOpen(img)) break;
+            var back = v.find(this.BACK, this.BACK_TH, this.BACK_REGION, img);
+            if (!back) break;
+            this._click(back);
+            sgs.log.i("点击山河绘卷返回箭头（第 " + attempt + " 轮）");
+            var deadline = new Date().getTime() + this.UI_WAIT_MS;
+            while (new Date().getTime() < deadline) {
+                sleep(500);
+                this._check();
+                if (this._home(v.frame(true))) {
+                    sgs.log.i("山河绘卷已关闭并确认回到主城");
+                    return true;
+                }
+            }
+        }
+        this._saveUnknownState("shanhe_return_unknown");
+        return false;
+    },
+    _saveUnknownState: function (tag) {
+        try {
+            var p = sgs.debugShots.save(sgs.vision.frame(true), tag);
+            sgs.log.w("山河绘卷已保存调试图 " + p);
+        } catch (e) {
+            sgs.log.w("山河绘卷调试图保存失败：" + e);
+        }
+    },
+    run: function (options) {
+        this._cancel = options && options.checkCancelled;
+        var progress = options && options.onProgress ? options.onProgress : function () {};
+        this._check();
+        if (!this._validFrame(sgs.vision.frame(true))) {
+            throw new Error("山河绘卷模拟器任务仅支持 960×540 横屏帧");
+        }
+        progress("打开山河绘卷", "识别书卷入口并确认奖励墙");
+        if (!this._openPanel()) {
+            return { status: "skipped", message: "未识别到山河绘卷入口" };
+        }
+        progress("检查奖励状态", "检查置灰「全部领取」");
+        this._check();
+        var panel = sgs.vision.frame(true);
+        if (!this._panelOpen(panel)) {
+            this._saveUnknownState("shanhe_panel_unknown");
+            throw new Error("山河绘卷奖励墙状态变化，停止操作");
+        }
+        var disabled = this._claimDisabled(panel);
+        if (!disabled) this._saveUnknownState("shanhe_claim_unknown");
+        else sgs.log.i("山河绘卷「全部领取」为置灰态，本轮无可领取奖励");
+        progress("返回主城", "识别返回箭头并复检主城");
+        if (!this._closePanel()) throw new Error("山河绘卷未能安全返回主城");
+        if (!disabled) {
+            return { status: "unconfirmed", message: "已退出山河绘卷并确认回城；领取状态待确认" };
+        }
+        return { status: "skipped", message: "山河绘卷全部领取为置灰态，已退出并确认回到主城" };
     }
 };
 
@@ -3523,7 +3815,8 @@ sgs.ui = {
         { id: "junqing", icon: "军", title: "紧急军情 · 一键挑战", desc: "三关一键挑战（耗体力约 30）", color: "FFA34A2A" },
         { id: "zhuxian", icon: "副", title: "主线副本扫荡", desc: "最新回扫荡 5 次（0 次时花 20 元宝重置）", color: "FF8A5A2B" },
         { id: "daily", icon: "全", title: "一键日常", desc: "邮件 → 小乔，依次跑完", color: "FFB8862B" },
-        { id: "shot", icon: "图", title: "截屏回传", desc: "把当前画面发到电脑", color: "FF46566B" }
+        { id: "shot", icon: "图", title: "截屏回传", desc: "把当前画面发到电脑", color: "FF46566B" },
+        { id: "shanhe", icon: "河", title: "山河绘卷 · 安全巡检", desc: "识别置灰奖励并返回；可领分支待补帧", color: "FF7A4FA8" }
     ],
 
     // ---------------- 基础设施 ----------------
