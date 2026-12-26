@@ -30,7 +30,8 @@ sgs.ui = {
         { id: "zhuxian", icon: "副", title: "主线副本扫荡", desc: "最新回扫荡 5 次（0 次时花 20 元宝重置）", color: "FF8A5A2B" },
         { id: "daily", icon: "全", title: "一键日常", desc: "邮件 → 小乔，依次跑完", color: "FFB8862B" },
         { id: "shot", icon: "图", title: "截屏回传", desc: "把当前画面发到电脑", color: "FF46566B" },
-        { id: "shanhe", icon: "河", title: "山河绘卷 · 安全巡检", desc: "识别置灰奖励并返回；可领分支待补帧", color: "FF7A4FA8" }
+        { id: "shanhe", icon: "河", title: "山河绘卷 · 安全巡检", desc: "识别置灰奖励并返回；可领分支待补帧", color: "FF7A4FA8" },
+        { id: "summon-tiangong", icon: "工", title: "天工降世 · 免费敲击", desc: "仅用免费次数敲一次；冷却跳过", color: "FF8A5A2B" }
     ],
 
     // ---------------- 基础设施 ----------------

@@ -64,7 +64,7 @@ function pointCount(f, point) {
 const cancelled = new Error('test cancellation');
 function expectCancelled(run) { assert.throws(run, error => error === cancelled); }
 
-for (const id of ['mail', 'mail-emu', 'xiaoqiao', 'xiaoqiao-emu', 'junqing', 'junqing-emu', 'shanhe', 'zhuxian']) {
+for (const id of ['mail', 'mail-emu', 'xiaoqiao', 'xiaoqiao-emu', 'junqing', 'junqing-emu', 'shanhe', 'summon-tiangong', 'zhuxian']) {
     test(id + ': initial options.checkCancelled prevents all clicks', () => {
         const f = load(id);
         expectCancelled(() => f.task.run({ checkCancelled() { throw cancelled; } }));
@@ -875,6 +875,122 @@ test('shanhe: cancellation after entry prevents return click', () => {
     const f = shanhe('home');
     expectCancelled(() => f.task.run({ checkCancelled() { if (f.clicks.length) throw cancelled; } }));
     assert.deepStrictEqual(f.clicks, [['point', 752, 55]]);
+});
+
+function summonTiangong(state = 'home') {
+    const f = load('summon-tiangong');
+    let diagnostics = 0;
+    f.context.sgs.debugShots = { save: () => { diagnostics++; return '/debug/tiangong.png'; } };
+    f.context.sgs.game = { PKG: 'game' };
+    f.context.currentPackage = () => 'game';
+    f.context.sgs.dailyRecovery = { homeReady: () => state === 'home' };
+    f.vision.frame = () => ({ getWidth: () => 960, getHeight: () => 540 });
+    f.vision.ocrRect = region => region === f.task.REWARD_TEXT_REGION && state === 'reward' ? '恭喜获得' : '';
+    f.vision.find = (template, threshold, region) => {
+        if (template === f.task.HOME_ENTRY && state === 'home') return { x: 520, y: 520 };
+        if (template === f.task.HALL_TITLE && state === 'hall') return { x: 146, y: 18 };
+        if (template === f.task.TIANGONG_ENTRY && state === 'hall') return { x: 426, y: 126 };
+        if (template === f.task.PANEL_TITLE && ['panel-free', 'reward', 'panel-cool', 'panel-unknown'].includes(state)) return { x: 171, y: 17 };
+        if (template === f.task.ONCE_BUTTON && ['panel-free', 'reward', 'panel-cool', 'panel-unknown'].includes(state)) return { x: 392, y: 461 };
+        if (template === f.task.FREE_LABEL && state === 'panel-free') return { x: 392, y: 506 };
+        if (template === f.task.COOLDOWN_LABEL && ['panel-cool', 'reward'].includes(state)) return { x: 395, y: 528 };
+        if (template === f.task.BACK && ['hall', 'panel-free', 'reward', 'panel-cool', 'panel-unknown'].includes(state)) return { x: 50, y: 18 };
+        return null;
+    };
+    f.vision.tap = (x, y, jitter) => {
+        assert.strictEqual(jitter, 0);
+        f.clicks.push(['point', x, y]);
+        if (x === 520 && y === 520) state = 'hall';
+        if (x === 426 && y === 126) state = 'panel-free';
+        if (x === 392 && y === 461) state = 'reward';
+        if (x === 120 && y === 250 && state === 'reward') state = 'panel-cool';
+        if (x === 50 && y === 18) {
+            state = ['panel-free', 'reward', 'panel-cool', 'panel-unknown'].includes(state) ? 'hall' : 'home';
+        }
+    };
+    f.setState = next => { state = next; };
+    Object.defineProperty(f, 'diagnostics', { get: () => diagnostics });
+    return f;
+}
+
+test('summon-tiangong: free attempt gets reward, closes it and returns home', () => {
+    const f = summonTiangong('home');
+    const r = f.task.run();
+    result(r, 'success');
+    assert.match(r.message, /免费敲击完成/);
+    assert.deepStrictEqual(f.clicks, [
+        ['point', 520, 520], ['point', 426, 126], ['point', 392, 461],
+        ['point', 120, 250], ['point', 50, 18], ['point', 50, 18]
+    ]);
+    assert.strictEqual(f.diagnostics, 0);
+});
+
+test('summon-tiangong: cooldown state skips without the single-use button click', () => {
+    const f = summonTiangong('home');
+    const tap = f.vision.tap;
+    f.vision.tap = (...args) => {
+        tap(...args);
+        if (args[0] === 426) f.setState('panel-cool');
+    };
+    const r = f.task.run();
+    result(r, 'skipped');
+    assert.match(r.message, /冷却/);
+    assert.deepStrictEqual(f.clicks, [
+        ['point', 520, 520], ['point', 426, 126], ['point', 50, 18], ['point', 50, 18]
+    ]);
+    assert.ok(!f.clicks.some(c => c[1] === 392));
+});
+
+test('summon-tiangong: missing home entry skips without clicks', () => {
+    const f = summonTiangong('home');
+    f.vision.find = () => null;
+    const r = f.task.run();
+    result(r, 'skipped');
+    assert.deepStrictEqual(f.clicks, []);
+});
+
+test('summon-tiangong: unknown panel state is diagnosed and returns without mining', () => {
+    const f = summonTiangong('home');
+    const tap = f.vision.tap;
+    f.vision.tap = (...args) => {
+        tap(...args);
+        if (args[0] === 426) f.setState('panel-unknown');
+    };
+    const r = f.task.run();
+    result(r, 'unconfirmed');
+    assert.strictEqual(f.diagnostics, 1);
+    assert.ok(!f.clicks.some(c => c[1] === 392));
+    assert.deepStrictEqual(f.clicks.slice(-2), [['point', 50, 18], ['point', 50, 18]]);
+});
+
+test('summon-tiangong: pre-existing reward overlay is closed before cooldown skip', () => {
+    const f = summonTiangong('home');
+    const tap = f.vision.tap;
+    f.vision.tap = (...args) => {
+        tap(...args);
+        if (args[0] === 426) f.setState('reward');
+    };
+    const r = f.task.run();
+    result(r, 'skipped');
+    assert.deepStrictEqual(f.clicks, [
+        ['point', 520, 520], ['point', 426, 126], ['point', 120, 250],
+        ['point', 50, 18], ['point', 50, 18]
+    ]);
+});
+
+test('summon-tiangong: cancellation before free click prevents spending action', () => {
+    const f = summonTiangong('home');
+    expectCancelled(() => f.task.run({
+        checkCancelled() { if (f.clicks.length >= 2) throw cancelled; }
+    }));
+    assert.deepStrictEqual(f.clicks, [['point', 520, 520], ['point', 426, 126]]);
+});
+
+test('summon-tiangong: non-960 frame refuses to run', () => {
+    const f = summonTiangong('home');
+    f.vision.frame = () => ({ getWidth: () => 540, getHeight: () => 960 });
+    assert.throws(() => f.task.run(), /仅支持 960×540/);
+    assert.deepStrictEqual(f.clicks, []);
 });
 
 function zhuxian(attempts, rewardText) {
