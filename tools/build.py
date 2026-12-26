@@ -376,6 +376,7 @@ MODS = [
     "src/tasks/junqing.js",
     "src/tasks/shanhe.js",
     "src/tasks/summon-tiangong.js",
+    "src/tasks/summon-shenwai.js",
     "src/tasks/zhuxian.js",
     "src/daily-recovery-emu.js",
     "src/daily-recovery.js",

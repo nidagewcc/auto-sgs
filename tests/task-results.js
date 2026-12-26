@@ -64,7 +64,7 @@ function pointCount(f, point) {
 const cancelled = new Error('test cancellation');
 function expectCancelled(run) { assert.throws(run, error => error === cancelled); }
 
-for (const id of ['mail', 'mail-emu', 'xiaoqiao', 'xiaoqiao-emu', 'junqing', 'junqing-emu', 'shanhe', 'summon-tiangong', 'zhuxian']) {
+for (const id of ['mail', 'mail-emu', 'xiaoqiao', 'xiaoqiao-emu', 'junqing', 'junqing-emu', 'shanhe', 'summon-tiangong', 'summon-shenwai', 'zhuxian']) {
     test(id + ': initial options.checkCancelled prevents all clicks', () => {
         const f = load(id);
         expectCancelled(() => f.task.run({ checkCancelled() { throw cancelled; } }));
@@ -991,6 +991,160 @@ test('summon-tiangong: non-960 frame refuses to run', () => {
     f.vision.frame = () => ({ getWidth: () => 540, getHeight: () => 960 });
     assert.throws(() => f.task.run(), /仅支持 960×540/);
     assert.deepStrictEqual(f.clicks, []);
+});
+
+function summonShenwai(state = 'home') {
+    const f = load('summon-shenwai');
+    let diagnostics = 0;
+    f.context.sgs.debugShots = { save: () => { diagnostics++; return '/debug/shenwai.png'; } };
+    f.context.sgs.game = { PKG: 'game' };
+    f.context.currentPackage = () => 'game';
+    f.context.sgs.dailyRecovery = { homeReady: () => state === 'home' };
+    f.vision.frame = () => ({ getWidth: () => 960, getHeight: () => 540 });
+    f.vision.find = template => {
+        if (template === f.task.HOME_ENTRY && state === 'home') return { x: 520, y: 520 };
+        if (template === f.task.HALL_TITLE && state === 'hall') return { x: 146, y: 18 };
+        if (template === f.task.SHENWAI_ENTRY && state === 'hall') return { x: 875, y: 385 };
+        if (template === f.task.PANEL_TITLE && ['panel-free', 'reward', 'panel-cool', 'panel-unknown'].includes(state)) return { x: 173, y: 22 };
+        if (template === f.task.ONCE_BUTTON && ['panel-free', 'reward', 'panel-cool', 'panel-unknown'].includes(state)) return { x: 403, y: 360 };
+        if (template === f.task.FREE_LABEL && state === 'panel-free') return { x: 359, y: 292 };
+        if (template === f.task.COOLDOWN_LABEL && ['panel-cool', 'reward'].includes(state)) return { x: 828, y: 523 };
+        if (template === f.task.REWARD_TITLE && state === 'reward') return { x: 482, y: 105 };
+        if (template === f.task.BACK && ['hall', 'panel-free', 'reward', 'panel-cool', 'panel-unknown'].includes(state)) return { x: 50, y: 18 };
+        return null;
+    };
+    f.vision.tap = (x, y, jitter) => {
+        assert.strictEqual(jitter, 0);
+        f.clicks.push(['point', x, y]);
+        if (x === 520 && y === 520) state = 'hall';
+        if (x === 875 && y === 360) state = 'panel-free';
+        if (x === 403 && y === 360) state = 'reward';
+        if (x === 120 && y === 250 && state === 'reward') state = 'panel-cool';
+        if (x === 50 && y === 18) {
+            state = ['panel-free', 'reward', 'panel-cool', 'panel-unknown'].includes(state) ? 'hall' : 'home';
+        }
+    };
+    f.setState = next => { state = next; };
+    Object.defineProperty(f, 'diagnostics', { get: () => diagnostics });
+    return f;
+}
+
+test('summon-shenwai: free attempt gets reward, closes it and returns home', () => {
+    const f = summonShenwai('home');
+    const r = f.task.run();
+    result(r, 'success');
+    assert.match(r.message, /免费转盘完成/);
+    assert.deepStrictEqual(f.clicks, [
+        ['point', 520, 520], ['point', 875, 360], ['point', 403, 360],
+        ['point', 120, 250], ['point', 50, 18], ['point', 50, 18]
+    ]);
+    assert.strictEqual(f.diagnostics, 0);
+});
+
+test('summon-shenwai: cooldown state skips without the single spin click', () => {
+    const f = summonShenwai('home');
+    const tap = f.vision.tap;
+    f.vision.tap = (...args) => {
+        tap(...args);
+        if (args[0] === 875) f.setState('panel-cool');
+    };
+    const r = f.task.run();
+    result(r, 'skipped');
+    assert.match(r.message, /冷却/);
+    assert.deepStrictEqual(f.clicks, [
+        ['point', 520, 520], ['point', 875, 360], ['point', 50, 18], ['point', 50, 18]
+    ]);
+    assert.ok(!f.clicks.some(c => c[1] === 403 && c[2] === 360));
+});
+
+test('summon-shenwai: missing home entry skips without clicks', () => {
+    const f = summonShenwai('home');
+    f.vision.find = () => null;
+    const r = f.task.run();
+    result(r, 'skipped');
+    assert.deepStrictEqual(f.clicks, []);
+});
+
+test('summon-shenwai: recognized hall can resume without clicking city entry', () => {
+    const f = summonShenwai('hall');
+    assert.strictEqual(f.task.canStartFromCurrent(), true);
+    const tap = f.vision.tap;
+    f.vision.tap = (...args) => {
+        tap(...args);
+        if (args[0] === 875) f.setState('panel-cool');
+    };
+    const r = f.task.run();
+    result(r, 'skipped');
+    assert.deepStrictEqual(f.clicks, [
+        ['point', 875, 360], ['point', 50, 18], ['point', 50, 18]
+    ]);
+});
+
+test('summon-shenwai: recognized cooldown panel can resume and return home', () => {
+    const f = summonShenwai('panel-cool');
+    assert.strictEqual(f.task.canStartFromCurrent(), true);
+    const r = f.task.run();
+    result(r, 'skipped');
+    assert.deepStrictEqual(f.clicks, [
+        ['point', 50, 18], ['point', 50, 18]
+    ]);
+});
+
+test('summon-shenwai: unknown panel state is diagnosed and returns without spinning', () => {
+    const f = summonShenwai('home');
+    const tap = f.vision.tap;
+    f.vision.tap = (...args) => {
+        tap(...args);
+        if (args[0] === 875) f.setState('panel-unknown');
+    };
+    const r = f.task.run();
+    result(r, 'unconfirmed');
+    assert.strictEqual(f.diagnostics, 1);
+    assert.ok(!f.clicks.some(c => c[1] === 403 && c[2] === 360));
+    assert.deepStrictEqual(f.clicks.slice(-2), [['point', 50, 18], ['point', 50, 18]]);
+});
+
+test('summon-shenwai: pre-existing reward overlay is closed before cooldown skip', () => {
+    const f = summonShenwai('home');
+    const tap = f.vision.tap;
+    f.vision.tap = (...args) => {
+        tap(...args);
+        if (args[0] === 875) f.setState('reward');
+    };
+    const r = f.task.run();
+    result(r, 'skipped');
+    assert.deepStrictEqual(f.clicks, [
+        ['point', 520, 520], ['point', 875, 360], ['point', 120, 250],
+        ['point', 50, 18], ['point', 50, 18]
+    ]);
+});
+
+test('summon-shenwai: cancellation before free click prevents spending action', () => {
+    const f = summonShenwai('home');
+    expectCancelled(() => f.task.run({
+        checkCancelled() { if (f.clicks.length >= 2) throw cancelled; }
+    }));
+    assert.deepStrictEqual(f.clicks, [['point', 520, 520], ['point', 875, 360]]);
+});
+
+test('summon-shenwai: non-960 frame refuses to run', () => {
+    const f = summonShenwai('home');
+    f.vision.frame = () => ({ getWidth: () => 540, getHeight: () => 960 });
+    assert.throws(() => f.task.run(), /仅支持 960×540/);
+    assert.deepStrictEqual(f.clicks, []);
+});
+
+test('summon-shenwai: cooldown after a spin without reward evidence is unconfirmed', () => {
+    const f = summonShenwai('home');
+    const tap = f.vision.tap;
+    f.vision.tap = (...args) => {
+        tap(...args);
+        if (args[0] === 403) f.setState('panel-cool');
+    };
+    result(f.task.run(), 'unconfirmed');
+    assert.strictEqual(pointCount(f, [403, 360]), 1);
+    assert.strictEqual(pointCount(f, [120, 250]), 0);
+    assert.strictEqual(f.diagnostics, 1);
 });
 
 function zhuxian(attempts, rewardText) {

@@ -117,6 +117,21 @@ test('unconfirmed initial home fails without executing business or login', () =>
     assert.strictEqual(h.current().status, 'failed');
     assert(h.current().message.includes('未确认主城'));
 });
+test('task-recognized subpage can bypass initial home gate and still checks final home', () => {
+    const h = harness();
+    let calls = 0;
+    h.setHome(previous => previous !== null);
+    h.sgs.tasks['summon-shenwai'] = {
+        canStartFromCurrent() { return true; },
+        run() { calls++; return { status: 'skipped', message: '冷却跳过' }; }
+    };
+    h.ui.runTask('summon-shenwai', '身外化身');
+    h.run();
+    assert.strictEqual(calls, 1);
+    assert.deepStrictEqual(h.homeCalls, [{ previous: 'summon-shenwai', first: false }]);
+    assert.strictEqual(h.current().status, 'skipped');
+    assert.strictEqual(h.current().message, '冷却跳过');
+});
 test('failed final home cannot report business success', () => {
     const h = harness();
     h.setHome(previous => previous === null);

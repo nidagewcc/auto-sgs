@@ -31,7 +31,8 @@ sgs.ui = {
         { id: "daily", icon: "全", title: "一键日常", desc: "邮件 → 小乔，依次跑完", color: "FFB8862B" },
         { id: "shot", icon: "图", title: "截屏回传", desc: "把当前画面发到电脑", color: "FF46566B" },
         { id: "shanhe", icon: "河", title: "山河绘卷 · 安全巡检", desc: "识别置灰奖励并返回；可领分支待补帧", color: "FF7A4FA8" },
-        { id: "summon-tiangong", icon: "工", title: "天工降世 · 免费敲击", desc: "仅用免费次数敲一次；冷却跳过", color: "FF8A5A2B" }
+        { id: "summon-tiangong", icon: "工", title: "天工降世 · 免费敲击", desc: "仅用免费次数敲一次；冷却跳过", color: "FF8A5A2B" },
+        { id: "summon-shenwai", icon: "化", title: "身外化身 · 免费转盘", desc: "仅用免费次数转一次；冷却跳过", color: "FF8A5A2B" }
     ],
 
     // ---------------- 基础设施 ----------------
@@ -697,12 +698,24 @@ sgs.ui = {
                     self._lastResult = outcome.message;
                     return;
                 }
-                self._stepStatus(token, "确认主城", "检查当前主城，不自动登录或切号");
-                if (!sgs.dailyRecovery.ensureHome(null, function () { return self._token !== token; }, false)) {
-                    throw new Error("未确认主城，请先手动登录；不会自动登录或切号");
-                }
                 var task = sgs.tasks[id];
                 if (!task) throw new Error("任务不存在 " + id);
+                var canResumeFromSubpage = false;
+                if (typeof task.canStartFromCurrent === "function") {
+                    try {
+                        canResumeFromSubpage = !!task.canStartFromCurrent();
+                    } catch (resumeError) {
+                        sgs.log.w("任务当前子页面接续检查失败，回退到主城预检：" + resumeError);
+                        canResumeFromSubpage = false;
+                    }
+                }
+                self._stepStatus(token, "确认主城", canResumeFromSubpage
+                    ? "识别到任务已建模的子页面，由任务状态机接续"
+                    : "检查当前主城，不自动登录或切号");
+                if (!canResumeFromSubpage
+                    && !sgs.dailyRecovery.ensureHome(null, function () { return self._token !== token; }, false)) {
+                    throw new Error("未确认主城，请先手动登录；不会自动登录或切号");
+                }
                 var result = task.run({ checkCancelled: function () {
                     if (self._token !== token) { var e = new Error("任务已停止"); e.cancelled = true; throw e; }
                 }, onProgress: function (phase, detail) {
