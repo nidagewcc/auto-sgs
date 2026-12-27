@@ -61,6 +61,18 @@ sgs.tasks.mailEmu = {
         return sgs.vision.find(this.ENTRY, this.ENTRY_TH, this.ENTRY_REGION, sgs.vision.frame(true));
     },
 
+    // 外层默认先做主城预检；若上一轮/人工把邮件列表或奖励浮层留在前台，
+    // 只允许由本任务已建模的高阈值锚点接续，未知页面仍回退并安全失败。
+    canStartFromCurrent: function (suppliedFrame) {
+        try {
+            var img = suppliedFrame || sgs.vision.frame(true);
+            return !!img && (!!this._claim(img) || this._rewardFromImage(img));
+        } catch (e) {
+            sgs.log.w("邮件模拟器当前页面接续检查失败，回退主城预检：" + e);
+            return false;
+        }
+    },
+
     _claim: function (img) {
         var v = sgs.vision;
         return v.find(this.CLAIM, this.CLAIM_TH, this.CLAIM_REGION, img || v.frame(true));

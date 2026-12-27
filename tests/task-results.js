@@ -100,6 +100,43 @@ test('mail: delayed reward in widened region is accepted before closing mail', (
     f.vision.frame = force => { frames++; return frame(force); };
     result(f.task.run(), 'success');
 });
+test('mail-emu: recognized claim button allows current-page resume', () => {
+    const f = load('mail-emu');
+    const frame = { getWidth: () => 960, getHeight: () => 540 };
+    const queries = [];
+    f.vision.frame = () => frame;
+    f.vision.find = (template, threshold, region, img) => {
+        queries.push({ template, threshold, region: Array.from(region), hasFrame: img === frame });
+        return template === f.task.CLAIM ? { x: 177, y: 448 } : null;
+    };
+    assert.strictEqual(f.task.canStartFromCurrent(frame), true);
+    assert.deepStrictEqual(queries, [{
+        template: 'mail-emu/claim.png',
+        threshold: 0.8,
+        region: [70, 400, 280, 495],
+        hasFrame: true
+    }]);
+
+    f.vision.find = () => null;
+    assert.strictEqual(f.task.canStartFromCurrent(frame), false);
+});
+
+test('mail-emu: recognized reward layer allows current-page resume without claim', () => {
+    const f = load('mail-emu');
+    const frame = { getWidth: () => 960, getHeight: () => 540 };
+    f.vision.find = template => template === f.task.REWARD ? { x: 480, y: 90 } : null;
+    assert.strictEqual(f.task.canStartFromCurrent(frame), true);
+});
+
+test('mail wrapper delegates current-page resume only for 960 frames', () => {
+    const f = load('mail', ['mail-emu']);
+    f.context.sgs.tasks.mailEmu.canStartFromCurrent = frame => frame.mail === true;
+    assert.strictEqual(f.task.canStartFromCurrent(), false);
+    const frame = { getWidth: () => 960, getHeight: () => 540, mail: true };
+    f.vision.frame = () => frame;
+    assert.strictEqual(f.task.canStartFromCurrent(), true);
+});
+
 test('mail: unrelated OCR text remains unconfirmed and saves diagnostics', () => {
     const f = load('mail');
     let diagnostics = 0;
@@ -502,6 +539,44 @@ test('xiaoqiao-emu: 960 frame dispatches to emulator implementation', () => {
     assert.deepStrictEqual(f.clicks, []);
 });
 
+test('xiaoqiao-emu: recognized panel close anchor allows current-page resume', () => {
+    const f = load('xiaoqiao-emu');
+    const frame = { getWidth: () => 960, getHeight: () => 540 };
+    const queries = [];
+    f.vision.frame = () => frame;
+    f.vision.find = (template, threshold, region, img) => {
+        queries.push({ template, threshold, region: Array.from(region), hasFrame: img === frame });
+        return template === f.task.PANEL_CLOSE ? { x: 808, y: 118 } : null;
+    };
+    assert.strictEqual(f.task.canStartFromCurrent(frame), true);
+    assert.deepStrictEqual(queries, [{
+        template: 'xiaoqiao-emu/panel-close.png',
+        threshold: 0.85,
+        region: [770, 80, 845, 155],
+        hasFrame: true
+    }]);
+
+    f.vision.find = () => null;
+    assert.strictEqual(f.task.canStartFromCurrent(frame), false);
+});
+
+test('xiaoqiao-emu: open panel anchor skips missing entry search', () => {
+    const f = load('xiaoqiao-emu');
+    f.task._panelOpenExplicit = () => false;
+    f.task._panelCloseVisible = () => true;
+    f.vision.find = () => { throw new Error('entry search must not run'); };
+    assert.doesNotThrow(() => f.task._openPanel());
+});
+
+test('xiaoqiao wrapper delegates current-page resume only for 960 frames', () => {
+    const f = load('xiaoqiao', ['xiaoqiao-emu']);
+    f.context.sgs.tasks.xiaoqiaoEmu.canStartFromCurrent = frame => frame.panel === true;
+    assert.strictEqual(f.task.canStartFromCurrent(), false);
+    const frame = { getWidth: () => 960, getHeight: () => 540, panel: true };
+    f.vision.frame = () => frame;
+    assert.strictEqual(f.task.canStartFromCurrent(), true);
+});
+
 test('xiaoqiao-emu: completion closes result and panel with recognized template clicks', () => {
     const f = xiaoqiaoEmu('done');
     const r = f.task.run();
@@ -542,17 +617,59 @@ test('xiaoqiao-emu: cancellation after confirm recognition prevents spending cli
     assert.strictEqual(f.confirmClicks(), 0);
 });
 
-test('xiaoqiao-emu: missing entry never falls back to full-screen or fixed-point click', () => {
+test('xiaoqiao-emu: specific left-edge candidate is preferred before legacy right template', () => {
     const f = load('xiaoqiao-emu');
     const queries = [];
+    f.vision.find = (template, threshold, region, img) => {
+        queries.push({ template, threshold, region: Array.from(region), hasFrame: !!img });
+        return template === f.task.ENTRY_LEFT ? { x: 10, y: 161 } : { x: 934, y: 205 };
+    };
+
+    const point = f.task._findAvatar();
+    assert.deepStrictEqual(point, { x: 10, y: 161 });
+    assert.deepStrictEqual(queries, [
+        { template: f.task.ENTRY_LEFT, threshold: 0.85, region: [0, 70, 45, 470], hasFrame: true }
+    ]);
+    assert.deepStrictEqual(f.clicks, []);
+});
+
+test('xiaoqiao-emu: legacy right candidate is only queried after left edge misses', () => {
+    const f = load('xiaoqiao-emu');
+    const queries = [];
+    f.vision.find = (template, threshold, region, img) => {
+        queries.push({ template, threshold, region: Array.from(region), hasFrame: !!img });
+        return template === f.task.ENTRY ? { x: 934, y: 205 } : null;
+    };
+
+    const point = f.task._findAvatar();
+    assert.deepStrictEqual(point, { x: 934, y: 205 });
+    assert.deepStrictEqual(queries, [
+        { template: f.task.ENTRY_LEFT, threshold: 0.85, region: [0, 70, 45, 470], hasFrame: true },
+        { template: f.task.ENTRY, threshold: 0.95, region: [885, 150, 960, 270], hasFrame: true }
+    ]);
+    assert.deepStrictEqual(f.clicks, []);
+});
+
+test('xiaoqiao-emu: missing entry never falls back to full-screen or fixed-point click', () => {
+    const f = load('xiaoqiao-emu');
+    f.task._panelCloseVisible = () => false;
+    const queries = [];
     f.vision.find = (template, threshold, region) => {
-        queries.push({ template, region });
+        if (template === f.task.ENTRY || template === f.task.ENTRY_LEFT) {
+            queries.push({ template, region: Array.from(region) });
+        }
         return null;
     };
     assert.throws(() => f.task.run(), /未识别到小乔模拟器入口/);
     assert.deepStrictEqual(f.clicks, []);
     assert(queries.length > 0);
-    assert(queries.every(q => JSON.stringify(q.region) === JSON.stringify(f.task.ENTRY_REGION)));
+    assert(queries.some(q => q.template === f.task.ENTRY &&
+        JSON.stringify(q.region) === JSON.stringify(f.task.ENTRY_REGION)));
+    assert(queries.some(q => q.template === f.task.ENTRY_LEFT &&
+        JSON.stringify(q.region) === JSON.stringify(f.task.ENTRY_LEFT_REGION)));
+    assert(queries.every(q =>
+        JSON.stringify(q.region) === JSON.stringify(f.task.ENTRY_REGION) ||
+        JSON.stringify(q.region) === JSON.stringify(f.task.ENTRY_LEFT_REGION)));
 });
 
 test('junqing: genuinely missing entry skips without challenge', () => {

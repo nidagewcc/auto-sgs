@@ -1166,8 +1166,22 @@ sgs.tasks.mail = {
     _saveClaimDiagnostic: function (raw) {
         try {
             var p = sgs.debugShots.save(sgs.vision.frame(true), "mail_claim_unconfirmed");
-            sgs.log.w("[mail] 领取证据不足，已保存调试图 " + p + " OCR=" + JSON.stringify(raw));
+            sgs.log.w("[mail] 领取证据不足，调试图保存失败 " + p + " OCR=" + JSON.stringify(raw));
         } catch (e) { sgs.log.w("[mail] 领取证据不足，调试图保存失败 " + e); }
+    },
+
+    canStartFromCurrent: function () {
+        try {
+            var v = sgs.vision;
+            var img = v.frame(true);
+            if (img && img.getWidth && img.getWidth() === 960 && img.getHeight && img.getHeight() === 540
+                && sgs.tasks.mailEmu && typeof sgs.tasks.mailEmu.canStartFromCurrent === "function") {
+                return !!sgs.tasks.mailEmu.canStartFromCurrent(img);
+            }
+        } catch (e) {
+            sgs.log.w("邮件当前页面接续检查失败，回退主城预检：" + e);
+        }
+        return false;
     },
 
     run: function (options) {
@@ -1318,6 +1332,18 @@ sgs.tasks.mailEmu = {
 
     _findEntry: function () {
         return sgs.vision.find(this.ENTRY, this.ENTRY_TH, this.ENTRY_REGION, sgs.vision.frame(true));
+    },
+
+    // 外层默认先做主城预检；若上一轮/人工把邮件列表或奖励浮层留在前台，
+    // 只允许由本任务已建模的高阈值锚点接续，未知页面仍回退并安全失败。
+    canStartFromCurrent: function (suppliedFrame) {
+        try {
+            var img = suppliedFrame || sgs.vision.frame(true);
+            return !!img && (!!this._claim(img) || this._rewardFromImage(img));
+        } catch (e) {
+            sgs.log.w("邮件模拟器当前页面接续检查失败，回退主城预检：" + e);
+            return false;
+        }
     },
 
     _claim: function (img) {
@@ -1756,6 +1782,20 @@ sgs.tasks.xiaoqiao = {
         return completionSeen;
     },
 
+    canStartFromCurrent: function () {
+        try {
+            var v = sgs.vision;
+            var img = v.frame(true);
+            if (img && img.getWidth && img.getWidth() === 960 && img.getHeight && img.getHeight() === 540
+                && sgs.tasks.xiaoqiaoEmu && typeof sgs.tasks.xiaoqiaoEmu.canStartFromCurrent === "function") {
+                return !!sgs.tasks.xiaoqiaoEmu.canStartFromCurrent(img);
+            }
+        } catch (e) {
+            sgs.log.w("小乔当前页面接续检查失败，回退主城预检：" + e);
+        }
+        return false;
+    },
+
     run: function (options) {
         var v = sgs.vision;
         var check = options && options.checkCancelled ? options.checkCancelled : function () { };
@@ -1862,10 +1902,18 @@ sgs.tasks.xiaoqiaoEmu = {
     id: "xiaoqiao-emu",
     name: "小乔助手·模拟器960",
 
+    // 旧右侧模板包含较多主城窗格背景，0.85 阈值会在球已移到左缘时误匹配静态背景；
+    // 提高到 0.95，只接受历史右侧球帧那种近乎完全一致的命中。
     ENTRY: "xiaoqiao-emu/entry.png",
-    // 只在右侧边带找入口，不做全屏兜底，避免点到主城武将。
     ENTRY_REGION: [885, 150, 960, 270],
-    ENTRY_TH: 0.85,
+    ENTRY_TH: 0.95,
+
+    // 用户可把悬浮球拖到左边缘，球体会被屏边裁成窄条。该模板只包含左缘脸部碎片，
+    // 离线正负帧分离明显，因此优先于较脆的旧右侧背景模板；搜索限定左边缘窄带，
+    // 并沿纵向覆盖不同贴边高度，不写死历史 y 坐标。
+    ENTRY_LEFT: "xiaoqiao-emu/entry-left-edge.png",
+    ENTRY_LEFT_REGION: [0, 70, 45, 470],
+    ENTRY_LEFT_TH: 0.85,
 
     TAB_REGION: [670, 165, 770, 225],
     TAB_CHECK: "日常",
@@ -1922,9 +1970,36 @@ sgs.tasks.xiaoqiaoEmu = {
     _findAvatar: function () {
         var v = sgs.vision;
         var img = v.frame(true);
-        var p = v.find(this.ENTRY, this.ENTRY_TH, this.ENTRY_REGION, img);
-        if (p) sgs.log.i("小乔模拟器入口命中，中心 " + p.x + "," + p.y);
-        return p;
+        var candidates = [
+            { name: "左侧贴边", template: this.ENTRY_LEFT, threshold: this.ENTRY_LEFT_TH, region: this.ENTRY_LEFT_REGION },
+            { name: "右侧贴边", template: this.ENTRY, threshold: this.ENTRY_TH, region: this.ENTRY_REGION }
+        ];
+        for (var i = 0; i < candidates.length; i++) {
+            var candidate = candidates[i];
+            var p = v.find(candidate.template, candidate.threshold, candidate.region, img);
+            if (p) {
+                sgs.log.i("小乔模拟器入口命中（" + candidate.name + "），中心 " + p.x + "," + p.y);
+                return p;
+            }
+        }
+        return null;
+    },
+
+    // 悬浮球可被用户拖到左边缘并被主城立绘/活动层遮成窄条；若面板已经打开，
+    // 用高特异的面板 X 锚点接续，避免外层主城预检把已知面板误拦。
+    _panelCloseVisible: function (img) {
+        var v = sgs.vision;
+        img = img || v.frame(true);
+        return !!(img && v.find(this.PANEL_CLOSE, this.PANEL_CLOSE_TH, this.PANEL_CLOSE_REGION, img));
+    },
+
+    canStartFromCurrent: function (suppliedFrame) {
+        try {
+            return this._panelCloseVisible(suppliedFrame);
+        } catch (e) {
+            sgs.log.w("小乔当前面板接续检查失败，回退主城预检：" + e);
+            return false;
+        }
     },
 
     _panelOpenExplicit: function () {
@@ -1935,14 +2010,14 @@ sgs.tasks.xiaoqiaoEmu = {
         var started = new Date().getTime();
         while (new Date().getTime() - started < timeoutMs) {
             this._check();
-            if (this._panelOpenExplicit()) return true;
+            if (this._panelOpenExplicit() || this._panelCloseVisible()) return true;
             sleep(600);
         }
         return false;
     },
 
     _openPanel: function () {
-        if (this._panelOpenExplicit()) return;
+        if (this._panelOpenExplicit() || this._panelCloseVisible()) return;
         var started = new Date().getTime();
         var avatar = null;
         while (!avatar && new Date().getTime() - started < this.PANEL_WAIT_MS) {

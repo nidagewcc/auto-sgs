@@ -74,6 +74,14 @@ test('tiangong cooldown template keeps only the stable prefix', () => {
         'cooldown template should omit variable remaining duration, got ' + size.width + 'x' + size.height);
 });
 
+test('xiaoqiao emulator edge entry templates stay as edge anchors', () => {
+    const left = pngDimensions('res/img/xiaoqiao-emu/entry-left-edge.png');
+    assert.deepEqual([left.width, left.height], [17, 26]);
+    const right = pngDimensions('res/img/xiaoqiao-emu/entry.png');
+    assert.ok(right.width <= 60 && right.height <= 70,
+        'right entry should remain a compact floating-ball anchor, got ' + right.width + 'x' + right.height);
+});
+
 test('junqing entry search uses widened safe lower-center region', () => {
     const env = junqingEnv();
     const regions = [];

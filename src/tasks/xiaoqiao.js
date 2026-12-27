@@ -202,6 +202,20 @@ sgs.tasks.xiaoqiao = {
         return completionSeen;
     },
 
+    canStartFromCurrent: function () {
+        try {
+            var v = sgs.vision;
+            var img = v.frame(true);
+            if (img && img.getWidth && img.getWidth() === 960 && img.getHeight && img.getHeight() === 540
+                && sgs.tasks.xiaoqiaoEmu && typeof sgs.tasks.xiaoqiaoEmu.canStartFromCurrent === "function") {
+                return !!sgs.tasks.xiaoqiaoEmu.canStartFromCurrent(img);
+            }
+        } catch (e) {
+            sgs.log.w("小乔当前页面接续检查失败，回退主城预检：" + e);
+        }
+        return false;
+    },
+
     run: function (options) {
         var v = sgs.vision;
         var check = options && options.checkCancelled ? options.checkCancelled : function () { };

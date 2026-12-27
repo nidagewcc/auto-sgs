@@ -63,8 +63,22 @@ sgs.tasks.mail = {
     _saveClaimDiagnostic: function (raw) {
         try {
             var p = sgs.debugShots.save(sgs.vision.frame(true), "mail_claim_unconfirmed");
-            sgs.log.w("[mail] 领取证据不足，已保存调试图 " + p + " OCR=" + JSON.stringify(raw));
+            sgs.log.w("[mail] 领取证据不足，调试图保存失败 " + p + " OCR=" + JSON.stringify(raw));
         } catch (e) { sgs.log.w("[mail] 领取证据不足，调试图保存失败 " + e); }
+    },
+
+    canStartFromCurrent: function () {
+        try {
+            var v = sgs.vision;
+            var img = v.frame(true);
+            if (img && img.getWidth && img.getWidth() === 960 && img.getHeight && img.getHeight() === 540
+                && sgs.tasks.mailEmu && typeof sgs.tasks.mailEmu.canStartFromCurrent === "function") {
+                return !!sgs.tasks.mailEmu.canStartFromCurrent(img);
+            }
+        } catch (e) {
+            sgs.log.w("邮件当前页面接续检查失败，回退主城预检：" + e);
+        }
+        return false;
     },
 
     run: function (options) {
