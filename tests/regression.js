@@ -60,6 +60,20 @@ test('junqing observes opening and closing after clicks', () => {
     env.task.run();
     assert.equal(env.task._panelOpen(), false);
 });
+function pngDimensions(relativePath) {
+    const buffer = fs.readFileSync(path.join(__dirname, '..', relativePath));
+    assert.equal(buffer.toString('ascii', 1, 4), 'PNG');
+    assert.equal(buffer.toString('ascii', 12, 16), 'IHDR');
+    return { width: buffer.readUInt32BE(16), height: buffer.readUInt32BE(20) };
+}
+
+test('tiangong cooldown template keeps only the stable prefix', () => {
+    const size = pngDimensions('res/img/summon-emu/cooldown-label.png');
+    assert.equal(size.height, 23);
+    assert.ok(size.width <= 80,
+        'cooldown template should omit variable remaining duration, got ' + size.width + 'x' + size.height);
+});
+
 test('junqing entry search uses widened safe lower-center region', () => {
     const env = junqingEnv();
     const regions = [];
